@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 from typing import Literal
@@ -22,7 +23,7 @@ from delta_agent_shared import ConfigDirs, DeltaError, Message
 from delta_agent_shared.types import CamelModel
 
 from ..llm import ChatRequest, LLMProvider
-from ..llm.providers import AnthropicProvider, OpenAICompatProvider
+from ..llm.providers import AnthropicProvider, DeepSeekProvider, OpenAICompatProvider, QwenProvider
 from .keystore import KeyStore
 
 Vendor = Literal["anthropic", "openai-compatible"]
@@ -114,9 +115,11 @@ class ProviderRegistry:
 
     def _save(self, data: ModelsFile) -> None:
         self._file.parent.mkdir(parents=True, exist_ok=True)
-        self._file.write_text(
+        tmp = self._file.with_name(self._file.name + ".tmp")
+        tmp.write_text(
             data.model_dump_json(by_alias=True, indent=2) + "\n", "utf-8"
         )
+        os.replace(tmp, self._file)
 
     # ── CRUD ──────────────────────────────────────────────────────────────
 
@@ -236,6 +239,12 @@ class ProviderRegistry:
             return AnthropicProvider(
                 api_key=api_key, base_url=cfg.base_url, model=cfg.model
             )
+        # 对齐 TS manager.ts：models.json 的 vendor 只存 anthropic|openai-compatible，
+        # DeepSeek/Qwen 按 provider id 识别 preset（vendor 字段不变）
+        if cfg.id == "deepseek":
+            return DeepSeekProvider(api_key=api_key, base_url=cfg.base_url, model=cfg.model)
+        if cfg.id == "qwen":
+            return QwenProvider(api_key=api_key, base_url=cfg.base_url, model=cfg.model)
         return OpenAICompatProvider(
             provider_id=cfg.id, api_key=api_key, base_url=cfg.base_url, model=cfg.model
         )

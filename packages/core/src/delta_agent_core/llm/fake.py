@@ -12,6 +12,9 @@ MockProvider（见 ``tests/unit/engine/conftest.py``，那是进程内桩）。
   ``DELTA_FAKE_LONG_REPLY=1`` 换长回复（SIGINT 竞态窗口用）。
 - ``error``：每次调用立即产出不可重试错误。
 - ``burn``：与 scripted 同构两轮脚本，但每轮 usage 200k/200k（触发预算轮前硬停）。
+
+aux 环境变量（T06）：``DELTA_FAKE_TOOL`` / ``DELTA_FAKE_TOOL_ARGS`` 覆盖 scripted
+剧情的工具名与参数（如 MCP 桥接工具 ``mcp__<server>__<tool>`` 的 attach 场景 E2E）。
 """
 
 from __future__ import annotations
@@ -81,13 +84,15 @@ class FakeProvider(LLMProvider):
     def _tool_call_events(
         call_id: str, *, input_tokens: int = 100, output_tokens: int = 20
     ) -> list[StreamEvent]:
-        half = len(_TOOL_ARGS) // 2
+        # DELTA_FAKE_TOOL / DELTA_FAKE_TOOL_ARGS（T06 aux）：覆盖 scripted 剧情的
+        # 工具名与参数（MCP attach 场景 E2E 用），缺省保持 read_file(note.txt)
+        tool = os.environ.get("DELTA_FAKE_TOOL") or "read_file"
+        args = os.environ.get("DELTA_FAKE_TOOL_ARGS") or _TOOL_ARGS
+        half = len(args) // 2
         return [
-            StreamEvent(
-                type="tool_call_delta", index=0, id=call_id, name="read_file", args_delta=""
-            ),
-            StreamEvent(type="tool_call_delta", index=0, args_delta=_TOOL_ARGS[:half]),
-            StreamEvent(type="tool_call_delta", index=0, args_delta=_TOOL_ARGS[half:]),
+            StreamEvent(type="tool_call_delta", index=0, id=call_id, name=tool, args_delta=""),
+            StreamEvent(type="tool_call_delta", index=0, args_delta=args[:half]),
+            StreamEvent(type="tool_call_delta", index=0, args_delta=args[half:]),
             StreamEvent(type="usage", input_tokens=input_tokens, output_tokens=output_tokens),
             StreamEvent(type="done"),
         ]

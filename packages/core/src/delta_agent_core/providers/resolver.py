@@ -17,7 +17,7 @@ from delta_agent_shared import DeltaError
 from ..llm.fake import FAKE_MODES, FakeProvider
 from ..llm.provider import LLMProvider
 from ..llm.providers.anthropic import AnthropicProvider
-from ..llm.providers.openai_compat import OpenAICompatProvider
+from ..llm.providers.openai_compat import DeepSeekProvider, OpenAICompatProvider, QwenProvider
 from .registry import ProviderRegistry
 
 # 家厂商环境变量约定（对齐 TS PROVIDER_ENV；anthropic 单独处理）
@@ -58,6 +58,11 @@ def resolve_provider(
             base = os.environ.get(base_env) if base_env else None
             if pid == "anthropic":
                 return AnthropicProvider(api_key=api_key, base_url=base, model=model)
+            # 与 registry._build 同口径：家厂商走专属类（preset base/model/thinking_field）
+            if pid == "deepseek":
+                return DeepSeekProvider(api_key=api_key, base_url=base, model=model)
+            if pid == "qwen":
+                return QwenProvider(api_key=api_key, base_url=base, model=model)
             return OpenAICompatProvider(
                 provider_id=pid, api_key=api_key, base_url=base, model=model
             )

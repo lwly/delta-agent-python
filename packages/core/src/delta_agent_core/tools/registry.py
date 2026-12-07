@@ -1,4 +1,4 @@
-"""ToolRegistry：登记 + 并行执行骨架（T03）。
+"""ToolRegistry：登记 + 并行执行（T03 骨架，T06 并行完备 + MCP attach 落地）。
 
 并发策略（对齐 TS registry.ts / P0-09）：
 - 全部调用经 ``asyncio.TaskGroup`` 并行执行，结果按输入顺序返回；
@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass
-from typing import Any
+import logging
+from typing import TYPE_CHECKING, Any
 
 from delta_agent_shared.errors import DeltaError
 from delta_agent_shared.types import ConfirmRequest, ToolCall, ToolResult, ToolSpec
@@ -22,17 +22,16 @@ from delta_agent_shared.types import ConfirmRequest, ToolCall, ToolResult, ToolS
 from .base import AgentTool, ToolContext
 from .permissions import PermissionGateway
 
-#: run_command 全局并发上限（P0-09 机制 M1 落地骨架，技术方案 §4.2）
+if TYPE_CHECKING:
+    from ..mcp.config import McpServerConfig
+    from ..mcp.manager import McpManager
+
+#: run_command 全局并发上限（P0-09 机制，技术方案 §4.2）
 CMD_CONCURRENCY = 2
 
 _WRITE_MUTEX_TOOLS = frozenset({"write_file", "edit_file"})
 
-
-@dataclass
-class McpServerConfig:
-    """M1 占位结构：真实字段（transport/command/args 等）属 T06 MCP 桥接。"""
-
-    name: str = ""
+logger = logging.getLogger("delta_agent_core.tools")
 
 
 class ToolRegistry:
@@ -50,9 +49,19 @@ class ToolRegistry:
 
         _register_builtins(self)
 
-    def attach_mcp(self, cfg: McpServerConfig) -> None:
-        """M1 预留签名：MCP 桥接实现属 T06。"""
-        raise NotImplementedError("MCP 桥接未实现（属 T06）")
+    async def attach_mcp(self, manager: McpManager, server_id: str, cfg: McpServerConfig) -> bool:
+        """连接 MCP 服务器并把其工具以 ``mcp__<server>__<tool>`` 桥接登记。
+
+        单服务器连接/注册失败不中断（返回 False 并记日志），其余服务器照常。
+        """
+        try:
+            await manager.connect(server_id, cfg)
+            registered = await manager.register_into(server_id, self)
+            logger.info("mcp server %s attached: %d tools", server_id, registered)
+            return True
+        except Exception as exc:  # noqa: BLE001 — 单服务器故障不阻塞其余 attach
+            logger.warning("mcp server %s attach failed: %s", server_id, exc)
+            return False
 
     def register(self, tool: AgentTool) -> None:
         if tool.name in self._tools:

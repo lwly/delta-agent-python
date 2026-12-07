@@ -634,6 +634,46 @@ class SessionHub:
 
 ---
 
+### T06（M2-Py，细化）多 Provider 补全 + MCP + 并行工具完备
+
+> 本节为 T06 粗粒度条目的开工再分解（2026-12-07，Qoder 追加）。分三个工作块：W1 多 Provider 补全 → W2 MCP 接入 → W3 并行完备测试补齐；W1/W3 可先行，W2 依赖 W1 的 registry `_build` 改动收敛后实施。
+
+#### W1 多 Provider 补全（DeepSeek/Qwen 参数化，N7）
+
+| 文件 | 职责要点 |
+|---|---|
+| `llm/providers/openai_compat.py` | 追加厂商 preset：`VENDOR_PRESETS`（deepseek → `https://api.deepseek.com/v1` / `deepseek-chat`；qwen → `https://dashscope.aliyuncs.com/compatible-mode/v1` / `qwen-plus`）与 `thinking_field_for(vendor, model)`（deepseek：模型名以 `deepseek-reasoner` 开头 → `reasoning_content`；qwen：`^qwen3|.*-thinking` 命中 → `reasoning_content`，对齐 TS 版 `providers/deepseek.ts` / `providers/qwen.ts`） |
+| `llm/providers/__init__.py` | 导出 `DeepSeekProvider` / `QwenProvider` 薄子类（仅 preset 注入，对齐 TS 命名） |
+| `providers/registry.py` | `_build` 按 vendor 注入 preset 默认 base_url/model 与 thinking_field（`models.json` 格式不变，仍同 TS 版 camelCase 结构） |
+| `tests/unit/llm/`（追加） | deepseek/qwen respx SSE 分片回放（文本/thinking 字段/tool_calls 乱序/坏 JSON）；`test_registry.py` 补 N7 差异用例：四家连通性端点与鉴权头断言（anthropic `x-api-key`+`anthropic-version`；openai/deepseek/qwen 均 Bearer，但 base_url 各异） |
+
+#### W2 MCP 接入（官方 `mcp` Python SDK）
+
+| 文件（均在 `packages/core/src/delta_agent_core/` 下） | 职责要点 |
+|---|---|
+| `mcp/config.py` | `McpServerConfig`（pydantic，camelCase 落盘：command/args/env/url/headers/timeoutMs）；`load_mcp_config(project_root)`（用户级 `~/.delta-py/mcp.json` 合并项目级 `.delta-py/mcp.json`，项目级同名覆盖；缺 command 与 url 的条目跳过）；`read_mcp_config_file` / `save_mcp_config`（按 scope 精确读写，供 CLI） |
+| `mcp/manager.py` | `McpManager`：连接生命周期（官方 SDK `stdio_client` / `streamablehttp_client` + `ClientSession`，AsyncExitStack 保活，connect 幂等）；`list_tools`；`call_tool`（60s 超时熔断、content→text、`isError` → fail）；`reconnect`（断线 ×3 指数退避，全败摘除 + 包级 logger 提示）；`disconnect_all`。transport 工厂可注入（测试用内存假 transport，不 spawn 子进程） |
+| `mcp/bridge.py` | `McpToolBridge(AgentTool)`：名 `mcp__<server>__<tool>`，description 加 `[MCP:<server>]` 前缀，`danger=confirm`，schema 取 inputSchema，execute 委托 `manager.call_tool` |
+| `tools/registry.py` | `attach_mcp` 从占位签名落地为真实实现（经 McpManager 连接 + 注册桥接工具；单服务器连接失败不中断其余注册） |
+| `session/service.py` | SessionService 装配：create 时 `load_mcp_config(project_root)` → 逐服务器 connect（失败告警不中断）→ 首次构建 registry 时 register_into（对齐 TS「新配置新会话生效」） |
+| CLI `commands/mcp.py` | `delta-py mcp add <name> --transport stdio --command "..." [--env K=V]` / `--transport http --url ... [--header K=V] [--timeout-ms N] [--project]`；`list`（全局+项目合并视图，header 值一律掩码）；`remove <name> [--project]`。header 值经 KeyStore `enc:v1:` 加密落盘，明文不落盘 |
+
+**W2 决策口径**（按设计文档/TS 对照默认执行，如需变更回写本文档）：
+- HTTP 传输采用 **streamable HTTP**（对齐 TS 版 F-48 `StreamableHTTPClientTransport`；设计文档「SSE」字样按 TS 实际实现理解）；
+- 重连失败/摘除提示走**包级 logging**，不新增 AgentEvent 事件类型（红线：新增事件类型需先回写设计文档）；
+- TS 版桥接的 untrusted 包裹（`wrapUntrusted`）Python 版尚未实现（属 P1 批次），本批次仅做 `[MCP:<server>]` 描述前缀，差异记录在案。
+
+**W2 验收标准**：
+1. `tests/unit/mcp/`：内存假 transport 下 connect → `mcp__*` 名注册进 ToolRegistry → execute 返回结果；重连 ×3 失败后摘除且 logger 有记录；配置加载合并（项目级覆盖全局）与 CLI add/list/remove（隔离 HOME）通过。
+2. DeepSeek/Qwen respx 分片回放用例通过（含 tool_calls 乱序/坏 JSON）。
+3. 并行完备测试：单轮 5+ tool_call（混合 write/read/run_command）并行 + 同文件互斥 + 命令上限全绿。
+4. `DELTA_FAKE_PROVIDER` E2E 在 MCP attach 场景回归通过（scripted 剧情 + 假 MCP 工具）。
+5. ruff + mypy 通过；隔离红线自检：全仓 grep 无 `~/.delta/`（非 `-py`）读写路径。
+
+**设计文档章节引用**：§1.1 D2/D3、§3 类图 mcp 段、§7-4、§6 T06 行、§8 N7。
+
+---
+
 ## 3. 任务依赖图
 
 ```mermaid

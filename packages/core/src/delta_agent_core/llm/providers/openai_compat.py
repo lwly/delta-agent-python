@@ -12,6 +12,7 @@ Qwen 等兼容端点）的统一适配，**不是**某一家厂商的专属实�
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -24,6 +25,31 @@ from ..sse import DONE_FRAME, SseClient, is_retriable_open_error
 
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_MODEL = "gpt-4o"
+
+DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+DEEPSEEK_DEFAULT_MODEL = "deepseek-chat"
+QWEN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+QWEN_DEFAULT_MODEL = "qwen-plus"
+
+#: 厂商 preset（对齐 TS 版 providers/deepseek.ts / providers/qwen.ts 的默认值）
+VENDOR_PRESETS: dict[str, tuple[str, str]] = {
+    "deepseek": (DEEPSEEK_BASE_URL, DEEPSEEK_DEFAULT_MODEL),
+    "qwen": (QWEN_BASE_URL, QWEN_DEFAULT_MODEL),
+}
+
+
+def thinking_field_for(vendor: str, model: str) -> str:
+    """厂商思考流字段判定（对齐 TS 版构造逻辑）：
+
+    - deepseek：模型名以 ``deepseek-reasoner`` 开头 → ``reasoning_content``；
+    - qwen：``^qwen3`` 或 ``*-thinking`` 系列 → ``reasoning_content``；
+    - 其余（含 openai 通用兼容）→ 空串（无思考字段）。
+    """
+    if vendor == "deepseek":
+        return "reasoning_content" if model.startswith("deepseek-reasoner") else ""
+    if vendor == "qwen":
+        return "reasoning_content" if re.search(r"^qwen3|.*-thinking", model) else ""
+    return ""
 
 
 def convert_messages(messages: list[Message]) -> list[dict[str, Any]]:
@@ -221,4 +247,56 @@ class OpenAICompatProvider(LLMProvider):
         return estimate_tokens_of(messages)
 
 
-__all__ = ["OpenAICompatProvider", "convert_messages", "convert_tools"]
+class DeepSeekProvider(OpenAICompatProvider):
+    """DeepSeek（OpenAI 兼容端点）；deepseek-reasoner 思考流走 ``reasoning_content``。"""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str | None = None,
+        model: str | None = None,
+        client: SseClient | None = None,
+    ) -> None:
+        resolved_model = model or DEEPSEEK_DEFAULT_MODEL
+        super().__init__(
+            provider_id="deepseek",
+            api_key=api_key,
+            base_url=base_url or DEEPSEEK_BASE_URL,
+            model=resolved_model,
+            thinking_field=thinking_field_for("deepseek", resolved_model),
+            client=client,
+        )
+
+
+class QwenProvider(OpenAICompatProvider):
+    """Qwen（DashScope OpenAI 兼容模式）；qwen3/-thinking 系列思考流走 ``reasoning_content``。"""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        base_url: str | None = None,
+        model: str | None = None,
+        client: SseClient | None = None,
+    ) -> None:
+        resolved_model = model or QWEN_DEFAULT_MODEL
+        super().__init__(
+            provider_id="qwen",
+            api_key=api_key,
+            base_url=base_url or QWEN_BASE_URL,
+            model=resolved_model,
+            thinking_field=thinking_field_for("qwen", resolved_model),
+            client=client,
+        )
+
+
+__all__ = [
+    "DeepSeekProvider",
+    "OpenAICompatProvider",
+    "QwenProvider",
+    "VENDOR_PRESETS",
+    "convert_messages",
+    "convert_tools",
+    "thinking_field_for",
+]

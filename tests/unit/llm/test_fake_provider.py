@@ -8,6 +8,11 @@ import pytest
 
 from delta_agent_core.llm.fake import FAKE_MODES, FINAL_TEXT, FakeProvider
 from delta_agent_core.llm.provider import ChatRequest
+from delta_agent_core.llm.providers.openai_compat import (
+    DeepSeekProvider,
+    OpenAICompatProvider,
+    QwenProvider,
+)
 from delta_agent_core.providers.keystore import KeyStore
 from delta_agent_core.providers.registry import ProviderConfig, ProviderRegistry
 from delta_agent_core.providers.resolver import resolve_provider
@@ -104,6 +109,56 @@ def test_env_api_key_path(
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
     provider = resolve_provider()
     assert provider.provider_id == "deepseek"
+
+
+def test_env_api_key_deepseek_applies_preset(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """复审 🟡1：env 路径与存储配置同口径，家厂商走专属类（preset + thinking_field）。"""
+    monkeypatch.delenv("DELTA_FAKE_PROVIDER", raising=False)
+    monkeypatch.delenv("DELTA_PROVIDER", raising=False)
+    monkeypatch.delenv("DELTA_MODEL", raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    provider = resolve_provider()
+    assert isinstance(provider, DeepSeekProvider)
+    assert provider.base_url == "https://api.deepseek.com/v1"
+    assert provider.default_model == "deepseek-chat"
+    assert provider.thinking_field == ""
+
+    monkeypatch.setenv("DELTA_MODEL", "deepseek-reasoner")
+    reasoner = resolve_provider()
+    assert isinstance(reasoner, DeepSeekProvider)
+    assert reasoner.default_model == "deepseek-reasoner"
+    assert reasoner.thinking_field == "reasoning_content"
+
+
+def test_env_api_key_qwen_applies_preset(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DELTA_FAKE_PROVIDER", raising=False)
+    monkeypatch.delenv("DELTA_PROVIDER", raising=False)
+    monkeypatch.delenv("DELTA_MODEL", raising=False)
+    monkeypatch.setenv("DASHSCOPE_API_KEY", "sk-test")
+    provider = resolve_provider()
+    assert isinstance(provider, QwenProvider)
+    assert provider.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert provider.default_model == "qwen-plus"
+    assert provider.thinking_field == ""
+
+    monkeypatch.setenv("DELTA_MODEL", "qwen3-max")
+    qwen3 = resolve_provider()
+    assert qwen3.thinking_field == "reasoning_content"
+
+
+def test_env_api_key_generic_openai_stays_generic(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DELTA_FAKE_PROVIDER", raising=False)
+    monkeypatch.delenv("DELTA_PROVIDER", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    provider = resolve_provider()
+    assert isinstance(provider, OpenAICompatProvider)
+    assert not isinstance(provider, (DeepSeekProvider, QwenProvider))
 
 
 def test_explicit_id_uses_stored_config(

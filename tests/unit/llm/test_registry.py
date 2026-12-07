@@ -9,7 +9,12 @@ import httpx
 import pytest
 import respx
 
-from delta_agent_core.llm.providers import AnthropicProvider, OpenAICompatProvider
+from delta_agent_core.llm.providers import (
+    AnthropicProvider,
+    DeepSeekProvider,
+    OpenAICompatProvider,
+    QwenProvider,
+)
 from delta_agent_core.providers import (
     KeyStore,
     ProviderConfig,
@@ -200,3 +205,106 @@ def test_config_dir_isolation_negative(registry: ProviderRegistry, isolated_home
     for path_str in (file_str, secret_str):
         assert ".delta-py" in path_str
         assert "/.delta/" not in path_str and not path_str.endswith("/.delta")
+
+
+# ── T06 W1 / N7：四家连通性端点与参数化差异 ─────────────────────────────────
+
+
+def test_resolve_deepseek_applies_preset(registry: ProviderRegistry) -> None:
+    registry.upsert(ProviderConfig(id="deepseek", vendor="openai-compatible"), key="k")
+    p = registry.resolve("deepseek")
+    assert isinstance(p, DeepSeekProvider)
+    assert p.base_url == "https://api.deepseek.com/v1"
+    assert p.default_model == "deepseek-chat"
+    assert p.thinking_field == ""
+
+
+def test_resolve_deepseek_reasoner_thinking_field(registry: ProviderRegistry) -> None:
+    registry.upsert(
+        ProviderConfig(id="deepseek", vendor="openai-compatible", model="deepseek-reasoner"),
+        key="k",
+    )
+    p = registry.resolve("deepseek")
+    assert p.thinking_field == "reasoning_content"
+
+
+def test_resolve_qwen_applies_preset(registry: ProviderRegistry) -> None:
+    registry.upsert(ProviderConfig(id="qwen", vendor="openai-compatible"), key="k")
+    p = registry.resolve("qwen")
+    assert isinstance(p, QwenProvider)
+    assert p.base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    assert p.default_model == "qwen-plus"
+
+
+def test_resolve_qwen3_thinking_field(registry: ProviderRegistry) -> None:
+    registry.upsert(
+        ProviderConfig(id="qwen", vendor="openai-compatible", model="qwen3-max"), key="k"
+    )
+    assert registry.resolve("qwen").thinking_field == "reasoning_content"
+
+
+def test_resolve_generic_gateway_no_thinking(registry: ProviderRegistry) -> None:
+    registry.upsert(
+        ProviderConfig(id="my-gateway", vendor="openai-compatible", model="qwen3-max"), key="k"
+    )
+    # 自定义网关 id 不套厂商 preset：即使模型名撞 qwen3 也不开 thinking 字段
+    assert registry.resolve("my-gateway").thinking_field == ""
+
+
+@respx.mock
+async def test_connectivity_deepseek_endpoints(registry: ProviderRegistry) -> None:
+    registry.upsert(ProviderConfig(id="deepseek", vendor="openai-compatible"), key="k")
+    models_route = respx.get("https://api.deepseek.com/v1/models").mock(
+        return_value=httpx.Response(200, json={"data": [{"id": "deepseek-chat"}]})
+    )
+    respx.post("https://api.deepseek.com/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200,
+            content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    result = await registry.test("deepseek")
+    assert result.ok is True
+    assert "自动选用模型 deepseek-chat" in result.detail
+    assert models_route.called
+
+
+@respx.mock
+async def test_connectivity_auth_header_per_vendor(registry: ProviderRegistry) -> None:
+    """N7：anthropic 走 x-api-key + anthropic-version；openai 族走 Bearer。"""
+    registry.upsert(
+        ProviderConfig(id="anthropic", vendor="anthropic", model="claude-x"), key="k-ant"
+    )
+    anthropic_route = respx.post(ANTHROPIC_CHAT).mock(
+        return_value=httpx.Response(
+            200,
+            content=(
+                b'data: {"type":"message_start","message":{"usage":{"input_tokens":1}}}\n\n'
+                b'data: {"type":"message_stop"}\n\n'
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    assert (await registry.test("anthropic")).ok is True
+    req = anthropic_route.calls.last.request
+    assert req.headers["x-api-key"] == "k-ant"
+    assert "anthropic-version" in req.headers
+    assert "authorization" not in req.headers
+
+    registry.upsert(
+        ProviderConfig(id="qwen", vendor="openai-compatible", model="qwen-plus"), key="k-qwen"
+    )
+    qwen_route = respx.post(
+        "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            content=b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n',
+            headers={"content-type": "text/event-stream"},
+        )
+    )
+    assert (await registry.test("qwen")).ok is True
+    req = qwen_route.calls.last.request
+    assert req.headers["authorization"] == "Bearer k-qwen"
+    assert "x-api-key" not in req.headers

@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import typer
 
-from .commands import chat, models, resume
+from .commands import chat, mcp, models, resume
 
 app = typer.Typer(
     name="delta-py",
-    help="delta-agent Python 版 —— AI Coding Agent CLI（M1：chat / resume / models）。",
+    help="delta-agent Python 版 —— AI Coding Agent CLI（M2：chat / resume / models / mcp）。",
     no_args_is_help=True,
 )
 
 app.command(name="chat")(chat.chat)
 app.command(name="resume")(resume.resume)
 app.add_typer(models.app)
+app.add_typer(mcp.app)
 
 
 @app.callback()

@@ -20,7 +20,7 @@ from .permissions import (
     PermissionMode,
     PermissionPolicy,
 )
-from .registry import McpServerConfig, ToolRegistry
+from .registry import ToolRegistry
 from .sandbox import (
     COMMAND_WHITELIST,
     SANDBOX,
@@ -31,7 +31,6 @@ from .sandbox import (
 
 __all__ = [
     "COMMAND_WHITELIST",
-    "McpServerConfig",
     "SANDBOX",
     "TOOL_CAPABILITY",
     "AgentTool",

@@ -18,6 +18,7 @@ Provider（LLM）与权限/预算装配成一个可对话会话的编排层，�
 
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
@@ -37,6 +38,8 @@ from ..engine.base import RunInput
 from ..engine.hub import EngineHub
 from ..engine.react import ReactEngine
 from ..llm.provider import LLMProvider
+from ..mcp.config import McpServerConfig, load_mcp_config
+from ..mcp.manager import McpManager
 from ..prompts.assembler import PromptAssembler
 from ..providers.resolver import resolve_provider
 from ..tools.base import AskUserResponder, ConfirmResponder, ToolContext
@@ -45,6 +48,8 @@ from ..tools.registry import ToolRegistry
 from .store import SessionRow, SessionStore
 
 _ENGINE_NOT_FOUND = "session_not_found"
+
+logger = logging.getLogger("delta_agent_core.session")
 
 _ENGINE_MODES: tuple[str, ...] = ("react", "plan_execute", "multi_agent")
 
@@ -77,6 +82,7 @@ class SessionService:
         confirm: ConfirmResponder | None = None,
         ask_user: AskUserResponder | None = None,
         registry: ToolRegistry | None = None,
+        mcp_manager: McpManager | None = None,
         model: str = "",
         max_turns: int = 50,
         token_budget: int = 200_000,
@@ -89,6 +95,7 @@ class SessionService:
         self._confirm = confirm
         self._ask_user = ask_user
         self._registry = registry
+        self._mcp_manager = mcp_manager
         self._model = model
         self._max_turns = max_turns
         self._token_budget = token_budget
@@ -106,20 +113,38 @@ class SessionService:
         provider: LLMProvider | None = None,
         **kwargs: Any,
     ) -> SessionService:
-        """异步工厂：打开会话库 + 解析 Provider（显式实例优先，否则按环境/配置链）。"""
+        """异步工厂：打开会话库 + 解析 Provider（显式实例优先，否则按环境/配置链）。
+
+        MCP 自动装配（T06）：未显式注入 ``mcp_manager`` 时，按用户级/项目级
+        mcp.json 连接全部服务器（单服务器失败告警不中断，对齐 TS「新配置新会话
+        生效」）；注入了显式 manager 则完全接管装配。
+        """
         from delta_agent_shared import ConfigDirs
 
         store = await SessionStore.create(db_path or ConfigDirs.db_path())
         try:
             if provider is None:
                 provider = resolve_provider(provider_id)
+            service = cls(store, provider, **kwargs)
+            if service._mcp_manager is None:
+                configs: dict[str, McpServerConfig] = {}
+                try:
+                    configs = load_mcp_config(kwargs.get("project_root", "."))
+                except Exception as exc:  # noqa: BLE001 — 配置损坏不阻塞会话启动
+                    logger.warning("mcp 配置加载失败，本次会话不挂载 MCP: %s", exc)
+                if configs:
+                    manager = McpManager()
+                    await manager.connect_all(configs)
+                    service._mcp_manager = manager
         except BaseException:
             # Provider 解析失败：先收口连接（aiosqlite 后台线程未关闭会阻塞进程退出）
             await store.close()
             raise
-        return cls(store, provider, **kwargs)
+        return service
 
     async def close(self) -> None:
+        if self._mcp_manager is not None:
+            await self._mcp_manager.disconnect_all()
         await self.store.close()
 
     # ── 项目/会话管理 ─────────────────────────────────────────────────────────
@@ -195,7 +220,7 @@ class SessionService:
             max_turns=self._max_turns,
         )
 
-        hub = self._hub_for(row)
+        hub = await self._hub_for(row)
         events = hub.dispatch(
             ctx.mode, RunInput(text=input.text, history=history, tool_ctx=tool_ctx), ctx
         )
@@ -250,7 +275,7 @@ class SessionService:
             yield event
         await flush_assistant()
 
-    def _hub_for(self, row: SessionRow) -> EngineHub:
+    async def _hub_for(self, row: SessionRow) -> EngineHub:
         """按会话惰性构建引擎（会话级预算 N13）；plan_execute/multi_agent 由 hub 报未实现。"""
         mode: EngineMode = as_engine_mode(row.mode)
         hub = self._hubs.get(row.id)
@@ -260,6 +285,8 @@ class SessionService:
                 gateway = PermissionGateway(self._policy, confirm=self._confirm)
                 registry = ToolRegistry(gateway=gateway)
                 registry.register_builtins()
+            if self._mcp_manager is not None:
+                await self._mcp_manager.register_all_into(registry)
             engine = ReactEngine(
                 provider=self.provider,
                 registry=registry,

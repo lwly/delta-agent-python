@@ -161,6 +161,81 @@ async def test_run_command_semaphore_caps_concurrency(ctx: ToolContext) -> None:
     assert tool.max_active == 2  # 全局并发上限 2
 
 
+# ── T06 W3：混合批次并行完备（单轮 5+ 调用，互斥与上限同时生效）────────────
+
+
+class PathProbeWrite(FakeWriteTool):
+    """按 path 分别统计并发峰值的写探针（同文件互斥与跨文件并行可分别断言）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.path_active: dict[str, int] = {}
+        self.path_max: dict[str, int] = {}
+
+    async def execute(self, args: dict, ctx: ToolContext) -> ToolResult:
+        path = str(args.get("path", ""))
+        self.path_active[path] = self.path_active.get(path, 0) + 1
+        self.path_max[path] = max(self.path_max.get(path, 0), self.path_active[path])
+        try:
+            return await super().execute(args, ctx)
+        finally:
+            self.path_active[path] -= 1
+
+
+class ReadProbeTool(_ProbeTool):
+    name = "probe_read"
+    delay = 0.08
+
+
+async def test_mixed_batch_five_calls_guarantees_hold(ctx: ToolContext) -> None:
+    """单轮 7 个调用混合 write/read/run_command：
+
+    - 两个 write_file 写同一文件 → 互斥（同 path 峰值 =1）；
+    - 两个 run_command → 全局上限 2（cmd 探针峰值 =2）；
+    - 其余读探针并行（read 探针峰值 ≥2）；结果按输入顺序返回。
+    """
+    registry = ToolRegistry(gateway=PermissionGateway(confirm=approve_handler))
+    write = PathProbeWrite()
+    cmd = FakeRunCommandTool()
+    read = ReadProbeTool()
+    for tool in (write, cmd, read):
+        registry.register(tool)
+    calls = [
+        call("write_file", {"path": "same.txt"}, id="w1"),
+        call("write_file", {"path": "same.txt"}, id="w2"),
+        call("write_file", {"path": "other.txt"}, id="w3"),
+        call("run_command", {"command": "cmd1"}, id="c1"),
+        call("run_command", {"command": "cmd2"}, id="c2"),
+        call("probe_read", id="r1"),
+        call("probe_read", id="r2"),
+    ]
+    results = await registry.execute_all(calls, ctx)
+    assert [r.call_id for r in results] == ["w1", "w2", "w3", "c1", "c2", "r1", "r2"]
+    assert all(r.ok for r in results)
+    assert write.path_max["same.txt"] == 1  # 同文件互斥
+    assert write.max_active == 2  # other.txt 可与 same.txt 并行
+    assert cmd.max_active == 2  # run_command 全局上限
+    assert read.max_active >= 2  # 读操作不受限，并行执行
+
+
+async def test_two_same_file_writes_and_one_diff_file(ctx: ToolContext) -> None:
+    """同文件写串行期间，另一文件写不被阻塞（锁粒度为 per-file）。"""
+    registry = ToolRegistry(gateway=PermissionGateway(confirm=approve_handler))
+    write = FakeWriteTool()
+    write.delay = 0.05
+    registry.register(write)
+    results = await registry.execute_all(
+        [
+            call("write_file", {"path": "a.txt"}, id="1"),
+            call("write_file", {"path": "a.txt"}, id="2"),
+            call("write_file", {"path": "b.txt"}, id="3"),
+        ],
+        ctx,
+    )
+    assert all(r.ok for r in results)
+    assert write.max_active == 2  # a.txt 串行，但 b.txt 可与 a.txt 并行
+
+
 # ── 错误封装（自愈约定）───────────────────────────────────────────────────
 
 
@@ -374,9 +449,3 @@ def test_register_duplicate_rejected() -> None:
     registry.register(SlowReadTool())
     with pytest.raises(Exception, match="already registered"):
         registry.register(SlowReadTool())
-
-
-def test_attach_mcp_is_signature_only() -> None:
-    registry = ToolRegistry()
-    with pytest.raises(NotImplementedError):
-        registry.attach_mcp(ToolRegistry())  # 占位 cfg，M1 不校验类型

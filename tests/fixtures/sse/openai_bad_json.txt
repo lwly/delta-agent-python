@@ -1,0 +1,5 @@
+data: {oops-not-json
+
+data: {"choices":[{"index":0,"delta":{"content":"survived"}}]}
+
+data: [DONE]

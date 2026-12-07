@@ -1,0 +1,13 @@
+data: {"type":"message_start","message":{"usage":{"input_tokens":120}}}
+
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_01","name":"read_file"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"src/main.py\","}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"limit\":10}"}}
+
+data: {"type":"message_delta","usage":{"output_tokens":30}}
+
+data: {"type":"message_stop"}

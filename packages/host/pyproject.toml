@@ -1,0 +1,15 @@
+[project]
+name = "delta-agent-host"
+version = "0.1.0"
+description = "delta-agent Python — serve runtime (FastAPI host, M4/T08; fastapi/sse-starlette/uvicorn added then)"
+requires-python = ">=3.11"
+dependencies = [
+    "delta-agent-core",
+]
+
+[tool.uv.sources]
+delta-agent-core = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.8,<1.0"]
+build-backend = "uv_build"

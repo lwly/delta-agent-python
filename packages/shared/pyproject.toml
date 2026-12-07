@@ -1,0 +1,13 @@
+[project]
+name = "delta-agent-shared"
+version = "0.1.0"
+description = "delta-agent Python — cross-package protocol types, events, config paths and error contracts (dependency-free of core/cli/host)"
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2",
+    "pydantic-settings>=2",
+]
+
+[build-system]
+requires = ["uv_build>=0.8,<1.0"]
+build-backend = "uv_build"

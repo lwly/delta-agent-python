@@ -1,0 +1,691 @@
+# delta-agent Python 版 —— Qoder 逐任务开发执行文档
+
+> 版本：v1.0 ｜ 日期：2026-12-07 ｜ 作者：架构师 高见远（Gao）
+> 上游权威输入：`docs/design-python-rewrite.md`（v1.1）+ `docs/prd-python-rewrite.md`（v0.2）
+> 本文档定位：**供 Qoder（AI 编码 IDE）逐任务独立开发使用**。内容从设计文档 v1.1 蒸馏并自包含，未引入任何新决策。
+> 状态：待主理人确认后生效。
+
+---
+
+## 0. 文档头：目的与使用方法
+
+### 0.1 目的
+
+本仓库（`delta-agent-python/`）将由 Qoder 按任务逐个开发。Qoder 每次对话/会话的上下文有限，本文件将设计文档中的任务分解展开为**每个任务可独立、无歧义执行的工作单元**：
+
+- 单个任务章节内包含该任务所需的全部背景（文件清单、接口签名、验收标准）；
+- 跨任务共享的约定（事件模型、配置目录、编码规范等）统一收录在「全局共享知识」章节，**每次开工前必读**；
+- 需要深挖细节时，通过「相关设计文档章节引用」回查 `docs/design-python-rewrite.md`（下称"设计文档"，引用格式 §N）。
+
+### 0.2 使用方法（Qoder 每次会话的操作流程）
+
+1. **只领一个任务**：每次会话只处理任务列表中的一个任务（T01–T08），不要跨任务混合开发。
+2. **先读「全局共享知识」（本文件 §1）**：无论做哪个任务，§1 是必读前提，其中包含隔离红线与接口契约，违反即返工。
+3. **核对依赖**：确认该任务「依赖」列中的前置任务已完成（见 §3 依赖图与 §5 索引表）。
+4. **按交付内容实现**：严格按该任务的文件清单与职责要点实现；遇到「不做什么」清单中的项，直接跳过，不扩展。
+5. **按验收标准自检**：完成后逐条执行验收清单（pytest / 冒烟命令 / 行为断言），全部通过才算完成。
+6. **禁止越界**：不得修改 `docs/` 下的设计文档与 PRD；不得引入任务清单之外的依赖包；不得改密钥方案、事件模型、目录约定等已拍板决策。
+
+---
+
+## 1. 全局共享知识（每次会话必读）
+
+### 1.1 项目定位（一段话）
+
+delta-agent Python 版是对现有 TypeScript 项目 delta-agent 的技术栈重写：一个以 CLI 为核心入口的 AI Coding Agent，支持 ReAct / Plan-and-Execute / Multi-Agent 三种执行模式、4 家 LLM Provider 流式接入（SSE）、内置工具 + MCP 动态扩展工具、SQLite 会话存储、权限三档与路径沙箱。定位为**功能子集先行 + 双轨并行**：以 TS 版为功能蓝本与回归参照，行为对齐 TS 版但**配置与数据完全独立**（见 1.4）。里程碑：M1-Py（ReAct + 单 Provider + 11 工具 + 权限/沙箱端到端闭环，T01–T05）→ M2-Py（多 Provider + MCP + 并行完备，T06）→ M3-Py（Plan/Multi-Agent + 存储完备，T07）→ M4-Py（Web/headless/记忆/Skills 等 P1 批次，T08）。
+
+### 1.2 技术栈与版本约定
+
+| 项 | 约定 | 备注 |
+|----|------|------|
+| Python | **≥ 3.11**（硬性下限） | TaskGroup 是并行工具执行的结构化并发基础，禁用 3.10 及以下语法兼容写法 |
+| 包管理 | **uv + uv workspace monorepo** | 根 `pyproject.toml` 声明 workspace 成员与共享 dev 依赖组；`uv.lock` 提交入库 |
+| 数据校验/配置 | **pydantic ≥ 2** + pydantic-settings | 所有事件/配置/ToolCall schema 统一 pydantic v2 建模；序列化用 `model_dump(by_alias=True)` |
+| LLM 接入 | **httpx + httpx-sse**，自研 Provider 抽象 | 不引入 LiteLLM；SSE `data:` 帧/`[DONE]`/CRLF 解析交给 httpx-sse |
+| 存储 | **aiosqlite 直连 + 自研 migration runner** | 不用 ORM（SQLAlchemy 接口层已隔离，如用户偏好可后续切换）；WAL 模式 |
+| CLI | **Typer + Rich** | M1 确认卡用 Rich Prompt 实现；Textual（完整 TUI）属 P1-19 / M4，**M1 不引入** |
+| MCP | MCP 官方 Python SDK（`mcp` 包） | M2 引入（T06），M1 不需要 |
+| Key 加密 | `cryptography`（AES-256-GCM）+ `keyring` | 详见 1.6 |
+| Web host | FastAPI + sse-starlette + uvicorn | 仅 T08/M4 需要 |
+| 测试 | pytest + pytest-asyncio + respx + pytest-cov | 详见 1.7 测试约定 |
+| 质量门禁 | ruff + mypy | 全仓统一 lint/type gate，CI 双平台执行 |
+| 包名/命令名 | PyPI 包名 `delta-agent-py`，CLI 命令 **`delta-py`**，模块名 `delta_agent_*` | 设计文档 K4，避免与 TS 版 `delta` 二进制互踩 |
+| Agent 核心框架 | **自研循环**（不套 pydantic-ai / langgraph） | K8 已拍板；仅参考 pydantic-ai 的类型化事件风格，不引入依赖 |
+
+### 1.3 仓库结构与依赖方向
+
+uv workspace 四包（`packages/` 下），依赖方向**严格单向、禁止反向依赖**：
+
+```
+cli / host  →  core  →  shared
+（shared 不依赖任何包；core 不感知 CLI 与 Web）
+```
+
+```
+delta-agent-python/
+├── pyproject.toml                     # workspace 根：成员声明、共享依赖组、ruff/mypy/pytest 配置
+├── uv.lock
+├── README.md
+├── packages/
+│   ├── shared/                        # delta-agent-shared —— 跨包类型/事件/协议
+│   │   └── src/delta_agent_shared/    # events.py / types.py / config.py / errors.py
+│   ├── core/                          # delta-agent-core —— Agent 核心
+│   │   └── src/delta_agent_core/      # engine/ llm/ providers/ tools/ mcp/ prompts/ context/ session/ memory/ skills/ server/
+│   ├── cli/                           # delta-agent-cli —— 命令 delta-py
+│   │   └── src/delta_agent_cli/       # main.py commands/ repl.py confirm_card.py headless.py ui/
+│   ├── host/                          # delta-agent-host —— serve 运行时（M4）
+│   │   └── src/delta_agent_host/      # app.py sse.py static.py
+│   └── web/                           # 前端（T08/M4 拍板后定形态）
+├── tests/
+│   ├── fixtures/                      # fake provider 剧情定义 + 厂商 SSE 分片用例
+│   ├── unit/                          # 单测（engine/llm/tools/context/session 镜像分包）
+│   └── e2e/                           # CLI 冒烟（DELTA_FAKE_PROVIDER + 隔离 HOME）
+├── scripts/                           # fake provider 场景对齐脚本、发布脚本
+└── .github/workflows/ci.yaml          # matrix：macos-latest + windows-latest
+```
+
+### 1.4 配置目录约定与隔离红线（⚠ 最高优先级红线）
+
+配置目录**与 TS 版完全不互通**（2026-12-07 用户拍板，设计文档 K6 v1.1）。单一来源是 `packages/shared/src/delta_agent_shared/config.py` 的 `FILES` 常量：
+
+- **用户级 `~/.delta-py/`**：`models.json`、`mcp.json`、`cron.json`、`agent.db`（独立 DB）、`secret.key`（Key 加密 master key，权限 0600）、`plugin-trust.json`（远期）
+- **项目级 `<root>/.delta-py/`**：`agent.md`、`mcp.json`、`skills/`、`models.json`（Provider 覆盖）
+- **🔴 隔离红线**：Python 版任何代码路径**不得读/写** TS 版的 `~/.delta/` 与项目级 `.delta/`。所有路径解析必须经过 `config.py`，禁止在业务代码里硬编码 `~/.delta` 或 `.delta` 字样路径。
+- 文件**格式**沿用 TS 版相同结构（agent.md / mcp.json / skills / models.json 同名同格式），目的是便于对照文档与人工迁移，但两版目录互不感知。
+- 覆盖顺序（提示词/配置）：内置 < 项目级 `.delta-py/` < 会话级；Identity 层 locked。
+
+### 1.5 统一事件模型 / 错误码 / 命名约定（跨任务接口契约）
+
+1. **事件模型**：`AgentEvent` / `StreamEvent` 字段名与语义**与 TS 版逐一对应**（TS `packages/shared/src/index.ts`）。pydantic 序列化统一 `model_dump(by_alias=True)`。CLI、host、引擎三方消费同一模型，**禁止私加事件类型**——新增先回写设计文档。
+2. **错误处理**：`DeltaError` 基类 + `ProviderError` / `ToolError` / `SandboxError` / `BudgetExceededError` / `StorageError` 分层（`shared/errors.py`）。**工具失败不抛出中断主循环**，而是作为 Observation 回喂（对齐 TS 版自愈策略）。
+3. **CLI 退出码 0–5**：协议定义在 `shared/errors.py`。骨架期（T05）仅占位 0（成功）/ 1（一般错误）；完整语义对齐 TS 版 F-29，属 P1-06（T08），实施前需对照 TS 版 `prd-f29`（设计文档 N5 待确认项）。
+4. **命名约定**：模块/变量 snake_case；包名 `delta_agent_*`；内置工具名与 TS 版逐一相同（`read_file` … `ask_user`）；MCP 桥接工具名 `mcp__<server>__<tool>`；事件 type 用 snake_case 字符串字面量。
+5. **存储约定**：SQLite 开启 WAL；migration 用 `PRAGMA user_version` 单调递增，每个迁移一个编号函数（DDL 直接翻译 TS 版 `migrations.ts` 的 SQL，编号从 1 重新起）；软删除统一 `deleted_at` 字段；**原始消息永不删除**（压缩只追加 compactions 记录）。
+6. **异步约定**：全链路 asyncio；工具 `execute` 为 async；禁止在 core 内启动新事件循环；CLI/host 各自拥有唯一入口 `asyncio.run()`；取消传播用 `asyncio.Event` / `Task.cancel`（对齐 TS AbortSignal 语义）。
+7. **MVP 11 内置工具清单（已确认）**：`read_file` `write_file` `edit_file` `list_dir` `glob_search` `grep_search` `run_command` `run_tests` `web_fetch` `todo_write` `ask_user`（19 工具减去后续里程碑的 8 个：load_skill/unload_skill/save_memory/recall_memory/task/task_output/dispatch_task/task_status）。
+
+### 1.6 Key 加密方案（已拍板，不做 TS 版兼容）
+
+- **首次运行生成 32 字节随机 master key**，存 `~/.delta-py/secret.key`（文件权限 0600）。
+- `models.json` 中密文格式：`enc:v1:<iv>:<tag>:<data>`（各段 base64，**无 salt 段**）。
+- 加密算法 AES-256-GCM（`cryptography` 库）。
+- 系统 `keyring`（macOS Keychain / Windows Credential Manager）可用时优先存钥匙串，文件加密兜底。
+- **明确不做**：TS 版密文互解密、scrypt 派生、platformMachineId 收集、legacy secret 遍历。副作用：TS 版已配置的 API Key 不自动迁移，Python 版首次使用需重新录入。
+
+### 1.7 编码规范与测试约定
+
+- **类型注解**：全部公共函数/方法带完整类型注解；mypy 严格模式全仓通过（dev 依赖：`ruff` + `mypy`）。
+- **asyncio**：见 1.5-6；并发原语约定——工具并行 TaskGroup、write 互斥 per-file `asyncio.Lock` 表、`run_command` 全局并发 `asyncio.Semaphore(≤2)`、断流重试指数退避 ×3。
+- **日志**：统一 `logging` + 包级 logger（`delta_agent_core.llm` 等）；不 print 到 stdout（stdout 属于 CLI 渲染/JSON 输出契约）。
+- **测试约定**：
+  - **Fake Provider 机制**（跨语言对齐核心手段）：环境变量 `DELTA_FAKE_PROVIDER` 注入脚本化假 Provider，取值 `scripted`（脚本剧情）/ `error`（报错路径）/ `burn`（预算烧耗）/ 空（无 Provider）；配合隔离 HOME（HOME/USERPROFILE 指向临时目录）实现零网络零密钥。Python 版实现**同名环境变量与相同取值语义**，scripted 剧情定义自带于 `tests/fixtures/`。
+  - 单测层厂商 SSE 分片：respx 自录分片用例（含乱序/截断/坏 JSON），沉淀 `tests/fixtures/`。
+  - 引擎测试：Mock LLM 脚本化响应（正常/工具失败/死循环/预算耗尽）+ 事件流快照断言。
+  - 沙箱测试：`../`、软链接、绝对路径逃逸用例必须全拒绝。
+  - CI：macos + windows matrix 双平台跑同一套单测与 CLI 冒烟。M1 验收以 macOS 为主，Windows 为 CI 门禁不阻塞发布。
+- **文档注释**：每个新模块 docstring 需标注「本模块的 X 指的是…不是…」锚点注释格式，术语与 TS 版 `architecture-glossary.md` 对齐。
+
+---
+
+## 2. 任务列表（T01–T08）
+
+> T01–T05 为 M1-Py 的可直接开工任务；T06–T08 为 M2/M3/M4 粗粒度阶段任务，**开工前需再分解**（届时产出对应批次的细化章节，追加于本文档）。
+
+---
+
+### T01 项目基础设施 + shared 协议层
+
+- **任务编号**：T01 ｜ **名称**：项目基础设施 + shared 协议层
+- **里程碑**：M1-Py ｜ **依赖**：无（首个任务）｜ **建议执行顺序**：1
+- **目标**：搭起 uv workspace 四包骨架，并交付 shared 包的统一事件模型、类型、配置路径约定与错误契约。
+
+**交付内容**（新建文件清单）：
+
+| 文件（相对路径） | 职责要点 |
+|---|---|
+| `pyproject.toml` | workspace 根：`[tool.uv.workspace]` members 声明 `packages/*`；共享 dev 依赖组（pytest/pytest-asyncio/respx/pytest-cov/ruff/mypy）；ruff、mypy、pytest 统一配置 |
+| `uv.lock` | `uv lock` 生成产物，提交入库 |
+| `packages/shared/pyproject.toml` | 包 `delta-agent-shared`，模块 `delta_agent_shared`，仅依赖 pydantic ≥ 2、pydantic-settings |
+| `packages/core/pyproject.toml` | 包 `delta-agent-core`，依赖 shared + httpx/httpx-sse/pydantic/aiosqlite/cryptography/keyring |
+| `packages/cli/pyproject.toml` | 包 `delta-agent-cli`，依赖 core + typer/rich；entry point：`delta-py = delta_agent_cli.main:app` |
+| `packages/host/pyproject.toml` | 包 `delta-agent-host`，依赖 core（fastapi 等可先声明不装或按 M4 再加，依赖方向 core→shared 遵守） |
+| `packages/shared/src/delta_agent_shared/events.py` | `StreamEvent` / `AgentEvent` pydantic 模型，字段与 TS 版逐一对应（见下方签名） |
+| `packages/shared/src/delta_agent_shared/types.py` | `Message` / `ToolCall` / `ToolResult` / `Usage` / `UsageSummary` / `RunContext` / `EngineMode` / `SessionKind` / `ToolSpec` / `GenParams` / `ModelInfo` |
+| `packages/shared/src/delta_agent_shared/config.py` | `~/.delta-py/` 与 `.delta-py/` 路径与文件名**唯一来源**（`FILES` 常量 + 路径解析函数）；隔离红线实现点 |
+| `packages/shared/src/delta_agent_shared/errors.py` | `DeltaError` 基类 + 分层子类 + CLI 退出码 0–5 契约（骨架期 0/1） |
+| `.github/workflows/ci.yaml` | matrix macos-latest + windows-latest；`uv sync` → ruff → mypy → pytest |
+| `tests/unit/shared/` | 事件模型序列化（by_alias）、错误分层、config 路径断言（含**不指向 `~/.delta`** 的负向断言） |
+| `scripts/fake-provider-scenes.py` | `DELTA_FAKE_PROVIDER` 场景定义对齐脚本（scripted/error/burn/空），对齐 TS 版 `e2e/cli/e2e-cli.mjs` 语义 |
+
+**关键数据结构/接口签名**（实现基准，pydantic v2）：
+
+```python
+# events.py —— 字段名与 TS packages/shared/src/index.ts 逐一对应
+class StreamEvent(BaseModel):
+    type: Literal["text_delta", "thinking_delta", "tool_call_delta",
+                  "tool_call_done", "usage", "done", "error"]
+    text: str | None = None
+    index: int | None = None
+    id: str | None = None
+    name: str | None = None
+    args_delta: str | None = None
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+class AgentEvent(BaseModel):
+    type: Literal["text_delta", "thinking_delta", "tool_call_start", "tool_result",
+                  "confirm_request", "budget_warning", "compact_start", "compact_done",
+                  "usage_summary", "error", "done"]
+    turn: int | None = None
+    call: ToolCall | None = None
+    result: ToolResult | None = None
+    used_pct: float | None = None
+    usage: UsageSummary | None = None
+    error: AgentError | None = None
+
+# types.py
+EngineMode = Literal["react", "plan_execute", "multi_agent"]   # 外部 CLI 传参可用 react/plan-execute/multi-agent
+SessionKind = Literal["interactive", "headless", "cron"]
+class Message(BaseModel): role: str; content: str
+class ToolCall(BaseModel): id: str; name: str; arguments: str          # arguments 为 JSON 字符串
+class ToolResult(BaseModel): call_id: str; ok: bool; output: str; error: str | None = None
+class UsageSummary(BaseModel): input_tokens: int; output_tokens: int; cost: float
+class RunContext(BaseModel): session_id: str; project_id: str; mode: EngineMode; max_turns: int = 50
+
+# config.py —— 隔离红线实现点
+class ConfigDirs:                     # 全部基于 ~/.delta-py 与 <root>/.delta-py
+    user_dir() -> Path; project_dir(root: Path) -> Path
+    db_path() -> Path                 # ~/.delta-py/agent.db
+    secret_key_path() -> Path         # ~/.delta-py/secret.key
+FILES: dict[str, str]                 # models.json / mcp.json / cron.json / agent.md / skills / secret.key 等
+
+# errors.py
+class DeltaError(Exception): code: str; message: str
+class ProviderError(DeltaError): ...
+class ToolError(DeltaError): ...
+class SandboxError(DeltaError): ...
+class BudgetExceededError(DeltaError): ...
+class StorageError(DeltaError): ...
+EXIT_OK = 0; EXIT_GENERIC_ERROR = 1   # 2–5 语义属 P1-06，骨架期占位
+```
+
+**不做什么**：
+- 不实现任何 LLM/工具/引擎/存储逻辑（那是 T02–T05）；
+- 不引入 fastapi/typer 等各包业务依赖的锁定版本之外的新包；
+- 不实现退出码 2–5 的具体语义（仅占位常量）；
+- 不写 README（属 T05）；
+- 不做 TS 版 `~/.delta/` 的任何读取或迁移逻辑。
+
+**验收标准**：
+1. `uv sync` 成功，四包均可在 workspace 内互相 import（依赖方向正确：shared 无反向依赖）。
+2. `uv run pytest tests/unit/shared/` 全绿：StreamEvent/AgentEvent `model_dump(by_alias=True)` 快照断言通过；config 路径断言为 `~/.delta-py/` 且**负向断言**路径字符串不含 `/.delta/`。
+3. `uv run ruff check . && uv run mypy packages/shared` 通过。
+4. `python -c "from delta_agent_shared.errors import EXIT_OK"`（或等价 import 冒烟）通过。
+5. CI 配置本地干跑（`act` 可选）：至少确认 yaml 语法与 matrix 声明正确。
+
+**设计文档章节引用**：§2（仓库结构）、§3 类图 shared 段、§7-1/2/3/4、§1.3 K4/K6、§6 T01 行。
+
+---
+
+### T02 LLM 接入层：SSE + Provider + 配置/Key 管理
+
+- **任务编号**：T02 ｜ **里程碑**：M1-Py ｜ **依赖**：T01 ｜ **建议执行顺序**：2（可与 T03 并行）
+- **目标**：交付 httpx-sse 流式封装、ToolCall 分片累积解析、Anthropic Provider（MVP 主力）+ OpenAI 兼容实现框架、ProviderRegistry 与 KeyStore。
+
+**交付内容**：
+
+| 文件（相对路径，均在 `packages/core/src/delta_agent_core/` 下） | 职责要点 |
+|---|---|
+| `llm/provider.py` | `LLMProvider` 抽象基类 + `ChatRequest` / `ModelInfo` 定义 |
+| `llm/sse.py` | `SseClient`：httpx-sse 封装，`data:` 帧/`[DONE]`/CRLF 解析；断流重试指数退避 ×3 |
+| `llm/toolcall_accum.py` | `ToolCallAccumulator`：按 index 累积 arguments 分片 + done 统一 JSON 校验 + 宽松修复兜底（对齐 TS 版 F-05 已验证算法，语义等价重写） |
+| `llm/providers/anthropic.py` | `AnthropicProvider`：`content_block_delta` → StreamEvent 归一化（MVP 全量实现） |
+| `llm/providers/openai_compat.py` | `OpenAICompatProvider`：`tool_calls[].function.arguments` 分片归一化；M1 为通用实现框架（DeepSeek/Qwen 参数化属 T06） |
+| `llm/providers/__init__.py` | Provider 注册出口 |
+| `providers/registry.py` | `ProviderRegistry`：CRUD / 启停排序 / 连通性测试（列模型 + 1-token 探测策略）/ `resolve()` 创建 LLMProvider；持久化 `~/.delta-py/models.json` |
+| `providers/keystore.py` | `KeyStore`：keyring 优先 + 随机 master key `~/.delta-py/secret.key`（0600）+ AES-256-GCM 文件加密，密文格式 `enc:v1:<iv>:<tag>:<data>`；**不做 TS 版互操作** |
+| `tests/unit/llm/` | respx 自录厂商 SSE 分片用例（正常/乱序/截断/坏 JSON）；registry/keystore 单测（临时 HOME 隔离） |
+| `tests/fixtures/`（追加） | SSE 分片 fixture 文件 |
+
+**关键接口签名**：
+
+```python
+class LLMProvider(ABC):
+    provider_id: str
+    def chat(self, req: ChatRequest) -> AsyncIterator[StreamEvent]: ...
+    def list_models(self) -> list[ModelInfo]: ...
+    def estimate_tokens(self, messages: list[Message]) -> int: ...
+
+class SseClient:
+    async def stream(self, url: str, headers: dict[str, str],
+                     body: dict) -> AsyncIterator[StreamEvent]: ...
+    # 断流重试：指数退避 ×3
+
+class ToolCallAccumulator:
+    _buf: dict[int, _AccumBuf]
+    def ingest(self, ev: StreamEvent) -> list[ToolCall]: ...   # 返回本批完成的 ToolCall
+    def finalize(self) -> list[ToolCall]: ...                   # 统一 JSON 校验 + 宽松修复兜底
+
+class ProviderRegistry:
+    def list(self) -> list[ProviderConfig]: ...
+    def upsert(self, cfg: ProviderConfig, key: str | None = None) -> None: ...
+    def remove(self, id: str) -> None: ...
+    async def test(self, id: str) -> TestResult: ...            # 连通性：列模型 + 1-token 探测
+    def resolve(self, id: str) -> LLMProvider: ...
+
+class KeyStore:
+    def get(self, id: str) -> str: ...
+    def set(self, id: str, key: str) -> None: ...
+    # keyring 可用 → 钥匙串；否则 master key + AES-256-GCM 文件
+```
+
+**不做什么**：
+- 不做 DeepSeek/Qwen 的参数化配置（T06）；不接入 MCP（T06）；
+- 不实现引擎调用链（引擎消费 Provider 属 T04）；
+- 不做 TS 版密文解密/scrypt/legacy 遍历（已拍板取消）；
+- 不引入 LiteLLM。
+
+**验收标准**：
+1. `uv run pytest tests/unit/llm/` 全绿：respx 回放 SSE 分片（含**乱序、截断、坏 JSON** 三类用例），`ToolCallAccumulator.finalize()` 产出合法 ToolCall 或触发宽松修复，断言与预期一致。
+2. Anthropic 分片归一化用例：`content_block_delta` → `text_delta` / `tool_call_delta` / `usage` 事件字段快照断言通过。
+3. KeyStore 单测（临时 HOME）：首次调用生成 `secret.key` 且权限 0600；set→get 往返一致；密文前缀 `enc:v1:`；无 keyring 环境走文件加密路径。
+4. ProviderRegistry upsert 后 `~/.delta-py/models.json`（临时目录）落盘格式与 TS 版结构同名同格式；`test()` 在 respx mock 下返回 TestResult。
+5. ruff + mypy 通过；隔离红线自检：全文件 grep 无 `~/.delta/`（非 `-py`）读写路径。
+
+**设计文档章节引用**：§1.1 D1/D2、§1.2（httpx-sse 行）、§1.3 K7、§3 类图 llm/providers 段、§7-1/6、§6 T02 行。
+
+---
+
+### T03 工具体系 + 权限三档 + 路径沙箱
+
+- **任务编号**：T03 ｜ **里程碑**：M1-Py ｜ **依赖**：T01（**可与 T02 并行**）｜ **建议执行顺序**：2'（并行组）
+- **目标**：交付 AgentTool 抽象、ToolRegistry 并行执行骨架（write 互斥 / run_command 信号量）、PermissionGateway 三档权限、PathSandbox 路径沙箱，以及 MVP 11 个内置工具。
+
+**交付内容**：
+
+| 文件（相对路径，均在 `packages/core/src/delta_agent_core/tools/` 下） | 职责要点 |
+|---|---|
+| `base.py` | `AgentTool` 抽象（name/description/schema/Danger 档位/execute）+ `ToolContext` + Danger 枚举 `safe|confirm|yolo_only` |
+| `registry.py` | `ToolRegistry`：登记（内置 + 后续 MCP 统一入口）/ `execute_all` 并行执行；write 类按文件 per-file `asyncio.Lock` 互斥；`run_command` 全局 `asyncio.Semaphore(2)`（P0-09 机制 M1 落地骨架） |
+| `permissions.py` | `TOOL_CAPABILITY` 能力档映射 + `PermissionGateway.check()` + `request_confirm()` 挂起-恢复事件协议（CLI/Web 共用） |
+| `sandbox.py` | `PathSandbox`：`resolve + realpath` 后强制 within-root；软链接逃逸防护；`command_allowlist()` 危险命令白名单 |
+| `builtin/__init__.py` | 11 工具注册出口（`register_builtins(registry)`） |
+| `builtin/read_file.py` `write_file.py` `edit_file.py` `list_dir.py` `glob_search.py` `grep_search.py` `run_command.py` `run_tests.py` `web_fetch.py` `todo_write.py` `ask_user.py` | 每工具一个文件：schema 定义 + async execute + Danger 档位标注；grep_search 运行时探测系统 ripgrep、缺失时 Python 纯实现兜底（设计文档 N2 推荐方案 b） |
+| `tests/unit/tools/` | 并行执行/互斥/信号量单测；权限三档决策单测；沙箱逃逸用例（`../`、软链接、绝对路径必须全拒绝） |
+
+**关键接口签名**：
+
+```python
+class AgentTool(ABC):
+    name: str; description: str; schema: JsonSchema
+    danger: Literal["safe", "confirm", "yolo_only"]
+    async def execute(self, args: dict, ctx: ToolContext) -> ToolResult: ...
+
+class ToolContext(BaseModel):
+    session_id: str; project_id: str
+    abort: asyncio.Event            # 取消传播，对齐 TS AbortSignal
+
+class ToolRegistry:
+    def register_builtins(self) -> None: ...
+    def attach_mcp(self, cfg: McpServerConfig) -> None: ...      # M1 预留签名，不实现
+    async def execute_all(self, calls: list[ToolCall]) -> list[ToolResult]:
+        ...  # TaskGroup 并行；write 按 per-file Lock；run_command 经 Semaphore(2)
+    _file_locks: dict[str, asyncio.Lock]; _cmd_sem: asyncio.Semaphore
+
+class PermissionGateway:
+    TOOL_CAPABILITY: dict[str, CapabilityRule]
+    def check(self, tool: AgentTool, args: dict, ctx: ToolContext) -> Decision: ...
+    async def request_confirm(self, call: ToolCall) -> ConfirmResult:
+        ...  # 挂起事件 → 等待 CLI/Web 恢复；三档：plan 只读 / default 写需确认 / yolo 双重开启
+
+class PathSandbox:
+    def assert_inside(self, root: Path, path: Path) -> None: ...  # resolve+realpath，逃逸抛 SandboxError
+    def command_allowlist(self, cmd: str) -> bool: ...
+```
+
+**不做什么**：
+- 不实现 MCP 桥接（`attach_mcp` 仅留签名，实现属 T06）；
+- 不做容器级沙箱（Seatbelt/Docker 属 P1-07/T08）；
+- 不实现确认卡的终端 UI（Rich 渲染属 T05 `confirm_card.py`），本任务只交付挂起-恢复事件协议；
+- 不做 19 工具中后置的 8 个工具（load_skill/unload_skill/save_memory/recall_memory/task/task_output/dispatch_task/task_status）。
+
+**验收标准**：
+1. `uv run pytest tests/unit/tools/` 全绿，至少覆盖：
+   - 并行执行：同轮多 tool_call 并行返回；同文件两次 write 串行（互斥）；并发 run_command 上限 2（信号量断言）。
+   - 权限：plan 档拒绝一切写工具；default 档 write 触发 confirm_request；yolo 档需双重开启标志。
+   - 沙箱：`../` 逃逸、软链接指向根外、绝对路径越界三类用例**全部抛 SandboxError**。
+2. 11 个内置工具全部可注册且 schema 可 JSON 序列化（供后续 Provider tools 参数使用）。
+3. 工具 execute 抛异常时不向上传播中断——错误被封装为 `ToolResult(ok=False)`（自愈策略约定，供 T04 引擎回喂）。
+4. ruff + mypy 通过；grep_search 无系统 ripgrep 环境下走 Python 兜底路径（单测模拟）。
+
+**设计文档章节引用**：§1.1 D3/D5、§3 类图 tools 段、§4.1 时序①（GW/TR 交互）、§7-4/7、§6 T03 行、§8 N2/N3。
+
+---
+
+### T04 ReAct 引擎 + 预算/压缩 + 提示词组装
+
+- **任务编号**：T04 ｜ **里程碑**：M1-Py ｜ **依赖**：T02、T03 ｜ **建议执行顺序**：3
+- **目标**：交付 ReactEngine 主循环（Thought→Action→Observation）、BudgetManager、ContextCompressor、PromptAssembler（L1–L7 + 三级覆盖）与 EngineHub 骨架。
+
+**交付内容**：
+
+| 文件（相对路径，均在 `packages/core/src/delta_agent_core/` 下） | 职责要点 |
+|---|---|
+| `engine/react.py` | `ReactEngine` 主循环：每轮轮前预算检查 → PromptAssembler 组装 → Provider chat（SSE）→ ToolCallAccumulator → 无 tool_calls 则文本终止 / 有则 PermissionGateway 校验 + ToolRegistry.execute_all → 压缩检查；异常自愈重试（上限可配）；工具失败作为 Observation 回喂不中断 |
+| `engine/hub.py` | `EngineHub`：按 EngineMode 分派；M1 仅 react 一路真实实现，预留 plan_execute / multi_agent 分派契约 |
+| `engine/mode_prompt.py` | 模式提示词段（EngineMode 对齐 TS engine/mode-prompt.ts；M1 实现 react 段，另两模式占位） |
+| `context/budget.py` | `BudgetManager`：会话级默认 200k tokens / ¥5；`check()` 轮前检查返回 GuardResult；`record()` 累加 UsageDelta；耗尽优雅终止输出摘要 |
+| `context/compressor.py` | `ContextCompressor`：tokens ≥ 80% 窗口触发、目标压到 55%、保留系统提示词 + 最近 6 轮原文 + 滚动摘要；**原始消息永不删除**（只追加 compactions 记录） |
+| `context/token_est.py` | `TokenEstimator`：估算口径——中文 1 token/字、英文 3 chars/token |
+| `prompts/assembler.py` | `PromptAssembler`：L1–L7 有序组装 + 静态段 hash 缓存（`static_cache`） |
+| `prompts/layers.py` | 七层：Identity / Environment / Project / Tools / Skills / Memory / Session（M1 Skills/Memory 层占位实现） |
+| `prompts/overrides.py` | `OverrideResolver`：三级覆盖 内置 < 项目 `.delta-py/` < 会话级；**Identity 层 locked 不可覆盖** |
+| `tests/unit/engine/` | Mock LLM 脚本化响应（正常 / 工具失败 / 死循环 / 预算耗尽）+ 事件流快照断言 |
+| `tests/unit/context/` | 预算阈值、压缩触发 80%/目标 55%/保留 6 轮断言 |
+| `tests/unit/prompts/` | 分层顺序、静态段缓存命中、三级覆盖优先级、Identity locked 负向用例 |
+
+**关键接口签名**：
+
+```python
+class AgentEngine(ABC):
+    def run(self, input: RunInput, ctx: RunContext) -> AsyncIterator[AgentEvent]: ...
+
+class ReactEngine(AgentEngine):
+    # 依赖注入：PromptAssembler / LLMProvider / ToolRegistry / PermissionGateway
+    #           / BudgetManager / ContextCompressor / ToolCallAccumulator 工厂
+    max_turns: int = 50
+    heal_retries: int                     # 异常自愈重试上限，可配
+
+class EngineHub:
+    def dispatch(self, mode: EngineMode, input: RunInput,
+                 ctx: RunContext) -> AsyncIterator[AgentEvent]: ...
+
+class BudgetManager:
+    token_budget: int = 200_000; cost_budget: float = 5.0
+    def check(self, ctx: RunContext) -> GuardResult: ...   # 轮前检查
+    def record(self, u: UsageDelta) -> None: ...
+
+class ContextCompressor:
+    trigger_pct: float = 0.80; target_pct: float = 0.55; keep_recent_turns: int = 6
+    async def maybe_compact(self, session) -> CompactResult: ...
+
+class PromptAssembler:
+    _layers: list[PromptLayer]; _static_cache: dict[str, str]
+    def assemble(self, overrides: OverrideSet) -> SystemPrompt: ...
+
+class OverrideResolver:
+    def resolve(self, builtin, project, session) -> OverrideSet: ...
+    # Identity 层 locked：任何覆盖尝试被拒绝
+```
+
+**不做什么**：
+- 不实现 PlanExecute / MultiAgent 引擎（T07；Hub 仅留分派契约与明确报错）；
+- 不做会话持久化（SessionStore 属 T05；本任务引擎测试用内存 mock）；
+- 不做记忆提炼与 Skills 加载的真实逻辑（layers 占位）；
+- 不做 CLI 渲染。
+
+**验收标准**：
+1. `uv run pytest tests/unit/engine/` 全绿：Mock LLM 四类剧情（正常文本终止 / 工具调用成功 / 工具失败回喂自愈 / 预算耗尽优雅终止）事件流快照断言全部通过。
+2. 事件流顺序断言：一轮内 `budget_warning`（仅超限时）→ text/thinking/tool_call 事件 → tool_result → compact 事件（仅触发时）→ done(usage)。
+3. 预算/压缩单测：80% 触发、55% 目标、最近 6 轮原文保留、compactions 追加且 messages 原始行不变。
+4. 提示词单测：L1–L7 顺序稳定；同一静态段二次 assemble 命中 hash 缓存；项目级覆盖压过内置；Identity 层覆盖尝试抛错。
+5. `EngineHub.dispatch(mode="react")` 端到端跑通 Mock LLM；`mode="plan_execute"` 返回明确「未实现」DeltaError。
+6. ruff + mypy 通过。
+
+**设计文档章节引用**：§3 类图 engine/context/prompts 段、§4.1 时序①、§7-1/2/3、§1.3 K9、§6 T04 行。
+
+---
+
+### T05 CLI 入口 + 会话持久化 + M1 集成验收
+
+- **任务编号**：T05 ｜ **里程碑**：M1-Py ｜ **依赖**：T04 ｜ **建议执行顺序**：4（M1 收口）
+- **目标**：交付 `delta-py` CLI（chat/resume/models）、REPL 与 Rich 确认卡、aiosqlite 会话存储 + migration、SessionService，并完成 **M1-Py 端到端集成验收**。
+
+**交付内容**：
+
+| 文件（相对路径） | 职责要点 |
+|---|---|
+| `packages/cli/src/delta_agent_cli/main.py` | Typer 入口（`app = typer.Typer()`），注册 chat/resume/models 命令；唯一 `asyncio.run()` 入口 |
+| `packages/cli/src/delta_agent_cli/repl.py` | 交互式 REPL：Rich 流式渲染 + 斜杠命令骨架（`/plan` `/search` 等占位） |
+| `packages/cli/src/delta_agent_cli/confirm_card.py` | Rich Prompt 确认卡：允许/拒绝/编辑参数；对接 PermissionGateway 挂起-恢复协议 |
+| `packages/cli/src/delta_agent_cli/headless.py` | headless 单发模式 `--json` 骨架（P1-06 完整协议属 T08；退出码用 0/1 占位） |
+| `packages/cli/src/delta_agent_cli/commands/{chat,resume,models}.py` | `delta-py chat`（含一次性任务）、`delta-py resume`（恢复历史会话）、`delta-py models`（Provider 列表/添加/测试，对接 ProviderRegistry） |
+| `packages/cli/src/delta_agent_cli/ui/renderer.py` | 流式渲染器：text_delta/thinking_delta 增量渲染、diff 彩色 |
+| `packages/core/src/delta_agent_core/session/db.py` | aiosqlite 连接管理 + WAL + 事务封装 |
+| `packages/core/src/delta_agent_core/session/migrations.py` | `MigrationRunner`：`PRAGMA user_version` 版本化迁移，编号从 1 起，DDL 翻译 TS 版 `migrations.ts` |
+| `packages/core/src/delta_agent_core/session/store.py` | `SessionStore`：projects/sessions/messages/compactions/usage 五表 CRUD + 软删除（deleted_at）+ `soft_delete/restore/purge` |
+| `packages/core/src/delta_agent_core/session/service.py` | `SessionService`：`open_session / send / resume`（core↔host 共享接口；send 内部调 EngineHub.dispatch） |
+| `tests/unit/session/` | migration 版本推进、五表 CRUD、软删除/恢复、WAL 断言 |
+| `tests/e2e/cli/` | CLI 冒烟：`DELTA_FAKE_PROVIDER=scripted/error/burn` + 隔离 HOME，零网络零密钥（对齐 TS 版 e2e-cli.mjs 机制） |
+| `README.md` | 安装（pipx/uvx）、`~/.delta-py/` 配置说明、快速开始 |
+
+**关键接口签名**：
+
+```python
+# session 层
+class MigrationRunner:
+    async def current_version(self, db) -> int: ...        # PRAGMA user_version
+    async def apply_all(self, db) -> None: ...             # 顺序执行编号迁移
+
+class SessionStore:
+    async def create_project(self, name: str) -> ProjectRow: ...
+    async def list_sessions(self, project_id: str) -> list[SessionRow]: ...
+    async def append_message(self, session_id: str, msg: Message) -> None: ...
+    async def list_messages(self, session_id: str) -> list[Message]: ...
+    async def append_usage(self, session_id: str, u: UsageSummary) -> None: ...
+    async def soft_delete(self, kind: str, id: str) -> None: ...   # deleted_at
+    async def restore(self, kind: str, id: str) -> None: ...
+    async def purge(self, kind: str, id: str) -> None: ...
+
+class SessionService:                                       # core↔host 共享接口
+    async def open_session(self, project_id: str, session_id: str | None = None) -> SessionHandle: ...
+    def send(self, session_id: str, input: RunInput) -> AsyncIterator[AgentEvent]: ...
+    async def resume(self, session_id: str) -> SessionHandle: ...  # 历史恢复进上下文
+
+# CLI 层
+# main.py: app = typer.Typer()；命令 chat/resume/models；唯一 asyncio.run()
+# confirm_card.py: async def render_and_wait(req: ConfirmRequest) -> ConfirmResult
+```
+
+**不做什么**：
+- 不做 headless 完整退出码协议（2–5 语义与结构化输出属 T08/P1-06）；
+- 不做 Web host / SessionHub（T07/T08）；
+- 不做 PlanTaskStore（tasks 表属 T07）；
+- 不做 TUI（Textual 属 M4/P1-19），确认卡保持 Rich Prompt 形态；
+- 不做自动配置迁移工具（双版本并存仅提供 README 迁移指引）。
+
+**验收标准（= M1-Py 验收）**：
+1. `uv run pytest tests/unit/session/` 全绿：空库迁移到最新版本；重复运行幂等；五表 CRUD 与软删除→恢复→purge 行为断言；`PRAGMA journal_mode` 为 wal。
+2. **E2E 冒烟**（隔离 HOME + `DELTA_FAKE_PROVIDER`）：
+   - `DELTA_FAKE_PROVIDER=scripted delta-py chat "任务"` → 全程零网络完成，输出 scripted 剧情 results，退出码 0；
+   - `DELTA_FAKE_PROVIDER=error …` → 报错路径走通，退出码 1；
+   - `DELTA_FAKE_PROVIDER=burn …` → 预算耗尽优雅终止并输出摘要；
+   - 会话落库于 `<隔离HOME>/.delta-py/agent.db`，**负向断言**该 HOME 下不存在 `.delta/` 目录被创建；
+   - `delta-py resume` 能恢复上条会话并继续 scripted 剧情。
+3. 确认卡流：default 档 write_file 触发 Rich 确认卡，选「允许」后工具执行、选「拒绝」后 Observation 回喂继续。
+4. `delta-py models add/list/test` 对 respx mock Provider 走通（连通性测试）。
+5. `uv build` 产出 wheel；`pipx install` 或 `uvx delta-agent-py` 安装验证命令可用（P0-17）。
+6. 全仓 `uv run pytest && uv run ruff check . && uv run mypy packages` 通过。
+
+**设计文档章节引用**：§2（cli/session 目录）、§3 类图 session 段、§4.1 时序①（CLI participant 交互）、§7-2/3/5/6、§6 T05 行、§8 N5/N6。
+
+---
+
+### T06（M2-Py 粗粒度）多 Provider 补全 + MCP + 并行工具完备
+
+- **任务编号**：T06 ｜ **里程碑**：M2-Py ｜ **依赖**：T05 ｜ **建议执行顺序**：5
+- **目标**：4 家 Provider 全量交付、MCP 官方 SDK 接入（stdio + SSE）、并行工具执行完备化。
+
+**交付内容**（粗粒度；开工前按本节边界再分解）：
+
+| 文件（相对路径，均在 `packages/core/src/delta_agent_core/` 下） | 职责要点 |
+|---|---|
+| `llm/providers/openai_compat.py` | DeepSeek/Qwen 参数化补全（base_url/model 映射） |
+| `providers/registry.py` | 补测：四家连通性测试差异核验（N7：各家 /models 端点差异） |
+| `mcp/manager.py` | `McpManager`：连接生命周期（官方 `mcp` SDK）、断线重连 ×3、不可用摘除 |
+| `mcp/bridge.py` | `McpToolBridge`：MCP 工具 → AgentTool，命名 `mcp__<server>__<tool>` |
+| `tools/registry.py` | 并行执行完备化：多 call 并行 + write 互斥 + run_command 上限全量测试补齐 |
+| `tests/unit/llm/`（追加） | openai/deepseek/qwen SSE 分片回放用例 |
+| `tests/unit/mcp/`（新建） | stdio 子进程 mock、重连、摘除、桥接命名断言 |
+
+CLI 侧配套：`mcp add/list/remove` 命令（配置落 `~/.delta-py/mcp.json`）。
+
+**关键接口签名**：
+
+```python
+class McpManager:
+    _clients: dict[str, McpClient]
+    async def connect(self, cfg: McpServerConfig) -> None: ...
+    def register_into(self, registry: ToolRegistry) -> None: ...
+    async def reconnect(self, server_id: str) -> None: ...     # ×3 后摘除
+
+class McpToolBridge(AgentTool):
+    name: str   # mcp__<server>__<tool>
+    async def execute(self, args: dict, ctx: ToolContext) -> ToolResult: ...  # 委托 client
+```
+
+**不做什么**：不做 Plan/Multi-Agent（T07）；不做 Web/SSE host（T08）；不改事件模型（新增事件类型需先回写设计文档）。
+
+**验收标准**：
+1. DeepSeek/Qwen respx SSE 分片回放用例通过（含 tool_calls 分片乱序/坏 JSON）。
+2. MCP：mock stdio server 场景下 `mcp add` → 连接 → 工具以 `mcp__*` 名注册进 ToolRegistry → 执行返回结果；断线重连 ×3 后摘除并有事件提示。
+3. 并行完备测试：单轮 5+ tool_call 并行，含混合 write/read/run_command，互斥与上限断言全绿。
+4. `DELTA_FAKE_PROVIDER` E2E 冒烟在 MCP attach 场景下回归通过。
+
+**设计文档章节引用**：§1.1 D2/D3、§3 类图 mcp 段、§7-4、§6 T06 行、§8 N7。
+
+---
+
+### T07（M3-Py 粗粒度）Plan-Execute + Multi-Agent + 存储完备
+
+- **任务编号**：T07 ｜ **里程碑**：M3-Py ｜ **依赖**：T06 ｜ **建议执行顺序**：6
+- **目标**：交付 PlanExecuteEngine（Planner DAG + 拓扑分层并行）、MultiAgentEngine（编排器/Worker Pool/检查者）、PlanTaskStore 与 SessionHub 收口。
+
+**交付内容**（粗粒度；开工前再分解）：
+
+| 文件（相对路径，均在 `packages/core/src/delta_agent_core/` 下） | 职责要点 |
+|---|---|
+| `engine/plan_execute.py` | `PlanExecuteEngine`：Planner DAG + 拓扑分层并行执行 |
+| `engine/multi_agent.py` | `MultiAgentEngine`：编排器 / Worker Pool（竞争领取）/ 检查者闭环 |
+| `engine/mode_prompt.py` | 补全 plan_execute / multi_agent 两段模式提示词 |
+| `session/tasks.py` | `PlanTaskStore`：tasks 表 + 状态机 `queued→running→completed|failed|canceled`、租约/心跳。**红线：与未来 worker_tasks 表禁止合并**（glossary §3/§4） |
+| `session/{store,migrations}.py` | 扩展表迁移 |
+| `server/hub.py` | `SessionHub`：运行中会话注册表 + 事件扇出（M3 起会话库收口，供 host 消费） |
+| `tests/unit/engine/`（追加） | 两引擎脚本化剧情 + 事件流快照；DAG 并行分层断言 |
+| `tests/unit/session/`（追加） | tasks 状态机、租约/心跳、孤儿处理 |
+
+CLI 侧配套：`--mode react/plan-execute/multi-agent` 三模式全通。
+
+**关键接口签名**：
+
+```python
+class PlanTaskStore:
+    async def create(self, node: PlanNode) -> str: ...
+    async def claim(self, worker_id: str) -> PlanNode | None: ...   # 竞争领取 + 租约
+    async def transition(self, id: str, to: TaskStatus) -> None: ...
+    # TaskStatus = Literal["queued","running","completed","failed","canceled"]
+
+class SessionHub:
+    def register(self, handle: SessionHandle) -> None: ...
+    def fanout(self, session_id: str) -> AsyncIterator[AgentEvent]: ...
+```
+
+**不做什么**：不做 worker_tasks 表（P1-16，属 T08 批次）；不做 Web 控制台（T08）；不改 EngineHub 分派契约。
+
+**验收标准**：
+1. Mock LLM 下三模式 E2E：`--mode plan-execute` DAG 分层并行执行且事件流快照通过；`--mode multi-agent` Worker Pool 竞争领取 + 检查者闭环通过。
+2. tasks 状态机单测全绿；存在 tasks 表迁移且编号延续 T05 的 user_version。
+3. `DELTA_FAKE_PROVIDER` 三模式冒烟回归通过；提示词 hash 缓存在三模式下全量生效（缓存命中断言）。
+
+**设计文档章节引用**：§3 类图 engine/session 段（PlanExecuteEngine/MultiAgentEngine/PlanTaskStore/SessionHub）、§7-8（glossary 对齐）、§6 T07 行。
+
+---
+
+### T08（M4-Py 批次，粗粒度）Web 控制台 + headless/SDK + 记忆/Skills/检索/回放 + 其余 P1
+
+- **任务编号**：T08 ｜ **里程碑**：M4-Py ｜ **依赖**：T07 ｜ **建议执行顺序**：7
+- **目标**：按 P1 批次交付 Web host、headless/SDK 完整协议、三层记忆、Skills、FTS5 检索、会话回放，及其余 P1 项按用户拍板排期。
+
+**交付内容**（粗粒度；**每个功能开工前需出单功能 mini-design**，对齐 TS 版 prd-f*/design-f*）：
+
+| 文件（相对路径） | 职责要点 |
+|---|---|
+| `packages/host/src/delta_agent_host/app.py` | FastAPI 装配：路由挂载 + 生命周期；持有 core SessionHub；**纯本地 127.0.0.1 监听** |
+| `packages/host/src/delta_agent_host/sse.py` | sse-starlette：AgentEvent → `text/event-stream`（消费同一事件模型） |
+| `packages/host/src/delta_agent_host/static.py` | Vue 构建产物静态托管（K5 方案 a；`packages/web` 形态待 N8 拍板后定） |
+| `packages/cli/src/delta_agent_cli/headless.py` | 完整退出码 0–5 协议 + 结构化输出（实施前对照 TS 版 `prd-f29`，N5） |
+| `packages/core/src/delta_agent_core/server/` | 只读 API（供 host 消费） |
+| `packages/core/src/delta_agent_core/memory/{l1,l2,l3}.py` | 三层记忆：L2 动态记忆（去重→配额→淘汰写入 + 召回评分）+ `save_memory`/`recall_memory` 工具 |
+| `packages/core/src/delta_agent_core/skills/{loader,layered}.py` | Skills 三层覆盖 + SKILL.md 包结构 + 两阶段按需加载 + `load_skill`/`unload_skill` 工具 |
+| `packages/core/src/delta_agent_core/session/search.py` | FTS5 全文 + 语义向量混合检索；embedding 不可用降级全文（P1-04） |
+| `packages/cli/src/delta_agent_cli/commands/replay.py` | 时间线回放（按 user 消息切分任务边界，P1-05） |
+| 其余 P1 新模块 | `sandbox/container.py`（Seatbelt/Docker，P1-07）、`changes/`（P1-09）、`hooks/`（P1-11）、`usage/report.py`（P1-12）、`cron/`（P1-08）、`tui/`（P1-19）等按用户拍板排期分批实施 |
+
+**不做什么**：不做 Electron/插件市场/自动更新/外部 Agent/远程同步/团队协作/插件系统（P2 全部，M4 后按需规划）；不做自动配置迁移。
+
+**验收标准**（批次级，逐子项另定）：
+1. host 冒烟：`delta-py serve` 后 127.0.0.1 可访问，SSE 会话链路（时序②）走通：创建会话 → 发消息 → SSE 收到 AgentEvent → done 关流。
+2. headless：`delta run "任务" --json` 结构化输出 + 退出码 0–5 协议对齐 TS 版 F-29 验证。
+3. 记忆/Skills：save→recall 往返、三层覆盖优先级、两阶段加载断言通过。
+4. 检索：FTS5 命中断言；禁用 embedding 通道后降级全文仍可用。
+5. CI 双平台回归全绿；每子项有独立单测与 mini-design 文档。
+
+**设计文档章节引用**：§1.3 K5、§3 类图（memory/skills/server）、§4.2 时序②、§6 T08 行、§8 N5/N8。
+
+---
+
+## 3. 任务依赖图
+
+```mermaid
+graph TD
+    T01[T01 基础设施+shared<br/>M1] --> T02[T02 LLM接入层<br/>M1]
+    T01 --> T03[T03 工具+权限+沙箱<br/>M1]
+    T02 --> T04[T04 ReAct引擎+预算/压缩+提示词<br/>M1]
+    T03 --> T04
+    T04 --> T05[T05 CLI+会话存储+M1验收<br/>M1]
+    T05 --> T06[T06 M2: 多Provider+MCP+并行完备]
+    T06 --> T07[T07 M3: Plan/Multi-Agent+存储完备]
+    T07 --> T08[T08 M4批次: Web+headless+记忆/Skills/检索+P1]
+
+    subgraph 并行组
+        T02
+        T03
+    end
+```
+
+**建议并行组**：T02 ‖ T03（同依赖 T01，互不依赖）；其余为线性链。
+
+---
+
+## 4. 任务索引表
+
+| 任务号 | 里程碑 | 依赖 | 预估相对规模 | 一句话目标 |
+|--------|--------|------|--------------|------------|
+| T01 | M1-Py | 无 | M | uv workspace 四包骨架 + shared 事件/类型/路径/错误契约 |
+| T02 | M1-Py | T01 | L | SSE 流式 + ToolCall 累积解析 + Anthropic/OpenAI 兼容 Provider + Registry/KeyStore |
+| T03 | M1-Py | T01 | M | AgentTool 抽象 + 并行/互斥/信号量 + 权限三档 + 路径沙箱 + MVP 11 工具 |
+| T04 | M1-Py | T02、T03 | L | ReactEngine 主循环 + 预算/压缩 + L1–L7 提示词组装 + EngineHub 骨架 |
+| T05 | M1-Py | T04 | L | delta-py CLI + REPL/确认卡 + aiosqlite 存储/migration + M1 端到端验收 |
+| T06 | M2-Py | T05 | L（粗粒度） | 4 家 Provider 全量 + MCP SDK 接入 + 并行工具完备 |
+| T07 | M3-Py | T06 | L（粗粒度） | Plan-Execute + Multi-Agent + PlanTaskStore + SessionHub 收口 |
+| T08 | M4-Py | T07 | L（粗粒度批次） | Web host + headless 完整协议 + 记忆/Skills/检索/回放 + 其余 P1 按需 |
+
+> T06–T08 为粗粒度阶段任务，**开工前需在本文档追加细化的批次章节**（文件清单、接口签名、逐项验收标准），再交 Qoder 执行。
+
+---
+
+## 5. 架构师备注（设计文档矛盾/缺口清单，未拍板不填补）
+
+撰写本文档过程中发现以下事项，**均维持设计文档原文，不自行填补决策**，供主理人确认：
+
+1. **设计文档 §7-2 交叉引用疑似笔误**：退出码 0–5 语义处写「**待确认 N6**」，但 N6 实际是「Windows 支持优先级」，退出码语义对应的是 **N5**（headless 退出码精确语义）。不影响实现（骨架期仅占位 0/1），建议下次修订设计文档时更正。
+2. **M1 里程碑口径与 PRD 草案存在交叉**：PRD §7 草案将 P0-05（Provider 配置管理）、P0-06（ToolCall 解析）划入 M2-Py，但设计文档将 T02（含 P0-05/P0-06）明确归入「M1-Py 拆为 T01–T05」。本文档以**设计文档为准**（T02 属 M1），PRD 里程碑草案无需回改，但排期汇报时两份文档口径需统一。
+3. **未拍板事项对任务的影响**（Qoder 开工前建议由主理人确认，否则按设计文档推荐默认值执行并在 PR 描述中标注）：
+   - **N2 ripgrep 分发**：影响 T03 `grep_search`。本文档按推荐默认 b（运行时探测 + Python 兜底）执行。
+   - **N4 migration DDL 直接翻译 TS 版**：影响 T05/T07。本文档按推荐默认（直接翻译、编号从 1 起）执行。
+   - **N5 退出码 2–5 语义**：影响 T08 headless。T05/T01 骨架仅占位 0/1，不受阻塞。
+   - **N6 Windows 优先级**：影响 CI 门禁策略。本文档按「macOS 为主验收、Windows 为 CI 门禁不阻塞」执行。
+   - **N7 Provider 连通性探测方式**：影响 T02/T06 `test()`。本文档按「列模型 + 1-token 探测」执行，各家端点差异实施时核验。
+   - **N8 `web/` 包形态**：影响 T08。T08 开工前必须拍板。
+4. **T03 `ask_user` 工具在 headless/无终端场景的行为**：设计文档未明确 headless 模式下 confirm 类工具与 `ask_user` 的降级策略（超时拒绝？直接拒绝？）。建议 T05 headless 骨架实现时以「无终端则确认请求自动拒绝并回喂 Observation」为最小安全实现，正式语义在 headless mini-design（T08/P1-06）中拍板。
+5. **`_AccumBuf` / `TestResult` / `GuardResult` / `CompactResult` / `OverrideSet` / `SessionHandle` 等辅助类型**：设计文档类图提及但未给字段级定义，本文档按类图名称保留占位，由 Qoder 在对应任务中按上下文最小实现；若实现中发现与 TS 版字段有对齐需求，回写设计文档后同步。

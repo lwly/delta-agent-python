@@ -1,0 +1,20 @@
+[project]
+name = "delta-agent-cli"
+version = "0.1.0"
+description = "delta-agent Python — CLI entry (command: delta-py)"
+requires-python = ">=3.11"
+dependencies = [
+    "delta-agent-core",
+    "typer>=0.12",
+    "rich>=13",
+]
+
+[project.scripts]
+delta-py = "delta_agent_cli.main:app"
+
+[tool.uv.sources]
+delta-agent-core = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.8,<1.0"]
+build-backend = "uv_build"

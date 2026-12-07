@@ -1,0 +1,184 @@
+{
+  "env_var": "DELTA_FAKE_PROVIDER",
+  "aux_env": {
+    "DELTA_FAKE_CHUNK_DELAY_MS": "0",
+    "DELTA_FAKE_LONG_REPLY": "0"
+  },
+  "project_fixture": {
+    "note.txt": "e2e note content"
+  },
+  "scenes": {
+    "scripted": {
+      "description": "确定性两轮脚本：历史无 tool 消息 → read_file(note.txt)；已有 tool 结果 → 终答案 E2E_FAKE_DONE（多轮运行可重复触发）",
+      "turns": [
+        {
+          "when": "no_tool_result_in_history",
+          "events": [
+            {
+              "type": "tool_call_delta",
+              "index": 0,
+              "id": "fake_call_1",
+              "name": "read_file",
+              "argsDelta": ""
+            },
+            {
+              "type": "tool_call_delta",
+              "index": 0,
+              "argsDelta": "{\"path\":\"n"
+            },
+            {
+              "type": "tool_call_delta",
+              "index": 0,
+              "argsDelta": "ote.txt\"}"
+            },
+            {
+              "type": "usage",
+              "inputTokens": 100,
+              "outputTokens": 20
+            },
+            {
+              "type": "done"
+            }
+          ]
+        },
+        {
+          "when": "has_tool_result_in_history",
+          "events": [
+            {
+              "type": "text_delta",
+              "text": "E2E_FAKE"
+            },
+            {
+              "type": "text_delta",
+              "text": "_DONE：任务"
+            },
+            {
+              "type": "text_delta",
+              "text": "已完成。"
+            },
+            {
+              "type": "usage",
+              "inputTokens": 100,
+              "outputTokens": 20
+            },
+            {
+              "type": "done"
+            }
+          ]
+        }
+      ],
+      "long_reply_text": "E2E_FAKE_LINE_0：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_1：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_2：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_3：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_4：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_5：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_6：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_7：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_8：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_9：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_10：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_11：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_12：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_13：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_14：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_15：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_16：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_17：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_18：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_19：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_20：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_21：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_22：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_23：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_24：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_25：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_26：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_27：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_28：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_29：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_30：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_31：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_32：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_33：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_34：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_35：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_36：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_37：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_38：流式分片用于 SIGINT 竞态窗口。\nE2E_FAKE_LINE_39：流式分片用于 SIGINT 竞态窗口。",
+      "assertions": {
+        "result_contains": "E2E_FAKE_DONE",
+        "tool_calls_include": [
+          "read_file"
+        ],
+        "usage_input_tokens_gt": 0
+      },
+      "exit_code_ts_f29": 0,
+      "exit_code_py_skeleton": 0
+    },
+    "error": {
+      "description": "每次调用立即产出不可重试错误（引擎致命错误路径）",
+      "turns": [
+        {
+          "when": "always",
+          "events": [
+            {
+              "type": "error",
+              "message": "e2e fake: fatal provider error",
+              "retriable": false
+            },
+            {
+              "type": "done"
+            }
+          ]
+        }
+      ],
+      "exit_code_ts_f29": 2,
+      "exit_code_py_skeleton": 1
+    },
+    "burn": {
+      "description": "与 scripted 同构两轮脚本，但每轮 usage 200k/200k；配 --max-cost 触发下一轮轮首预算 guard 硬停（优雅终止并输出摘要）",
+      "turns": [
+        {
+          "when": "no_tool_result_in_history",
+          "events": [
+            {
+              "type": "tool_call_delta",
+              "index": 0,
+              "id": "fake_call_1",
+              "name": "read_file",
+              "argsDelta": ""
+            },
+            {
+              "type": "tool_call_delta",
+              "index": 0,
+              "argsDelta": "{\"path\":\"n"
+            },
+            {
+              "type": "tool_call_delta",
+              "index": 0,
+              "argsDelta": "ote.txt\"}"
+            },
+            {
+              "type": "usage",
+              "inputTokens": 200000,
+              "outputTokens": 200000
+            },
+            {
+              "type": "done"
+            }
+          ]
+        },
+        {
+          "when": "has_tool_result_in_history",
+          "events": [
+            {
+              "type": "text_delta",
+              "text": "E2E_FAKE"
+            },
+            {
+              "type": "text_delta",
+              "text": "_DONE：任务"
+            },
+            {
+              "type": "text_delta",
+              "text": "已完成。"
+            },
+            {
+              "type": "usage",
+              "inputTokens": 200000,
+              "outputTokens": 200000
+            },
+            {
+              "type": "done"
+            }
+          ]
+        }
+      ],
+      "cli_args_ts": [
+        "--model",
+        "gpt-4o-mini",
+        "--max-cost",
+        "0.001"
+      ],
+      "exit_code_ts_f29": 4,
+      "exit_code_py_skeleton": 1,
+      "py_skeleton_note": "骨架期预算耗尽优雅终止输出摘要；退出码 4 语义 T08/N5 拍板"
+    },
+    "empty": {
+      "description": "DELTA_FAKE_PROVIDER 显式置空且隔离 HOME 无任何 Provider 配置/Key → 配置错误路径（证明外部路径零 Key 可跑）",
+      "env_value": "",
+      "exit_code_ts_f29": 1,
+      "exit_code_py_skeleton": 1
+    }
+  },
+  "isolation": {
+    "home_env": [
+      "HOME",
+      "USERPROFILE"
+    ],
+    "negative_assertion": "隔离 HOME 下不得创建 TS 版配置目录（.delta，非 -py）"
+  }
+}

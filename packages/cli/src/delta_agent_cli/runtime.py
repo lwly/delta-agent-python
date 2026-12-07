@@ -26,6 +26,27 @@ class RunOptions:
     max_cost: float | None = None
     max_turns: int = 50
     project_root: str = "."
+    #: 执行模式（CLI 连字符形态：react/plan-execute/multi-agent）
+    mode: str = "react"
+
+
+#: CLI 连字符形态 → EngineMode（DB 落库 snake_case）
+MODE_ALIASES: dict[str, str] = {
+    "react": "react",
+    "plan-execute": "plan_execute",
+    "multi-agent": "multi_agent",
+}
+
+
+def normalize_mode(raw: str) -> str:
+    """归一 --mode 取值；未知值抛 DeltaError（命令层转退出码 1）。"""
+    mode = MODE_ALIASES.get(raw.strip().lower())
+    if mode is None:
+        raise DeltaError(
+            f"未知执行模式: {raw}（可选 react / plan-execute / multi-agent）",
+            code="invalid_mode",
+        )
+    return mode
 
 
 def build_policy(opts: RunOptions) -> PermissionPolicy:
@@ -48,6 +69,7 @@ async def create_service(
         "policy": build_policy(opts),
         "project_root": opts.project_root,
         "model": opts.model,
+        "mode": opts.mode,
         "max_turns": opts.max_turns,
         "confirm": confirm,
         "ask_user": ask_user,

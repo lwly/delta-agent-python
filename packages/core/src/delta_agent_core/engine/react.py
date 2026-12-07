@@ -226,6 +226,10 @@ class ReactEngine(AgentEngine):
             todos=list(tool_ctx.todos),
         )
 
+    def system_text(self, ctx: RunContext, tool_ctx: ToolContext) -> str:
+        """组装一次完整 system prompt（供 Plan/Multi-Agent 的规划/检查调用复用）。"""
+        return self.assembler.assemble(self._prompt_ctx(ctx, tool_ctx), self.overrides).text
+
     def _finish(
         self, turn: int, total_input: int, total_output: int, note: str
     ) -> Iterator[AgentEvent]:

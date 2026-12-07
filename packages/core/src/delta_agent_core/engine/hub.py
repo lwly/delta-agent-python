@@ -1,8 +1,8 @@
-"""EngineHub：按 EngineMode 分派（T04 骨架，对齐 TS server/hub.ts 分派语义）。
+"""EngineHub：按 EngineMode 分派（对齐 TS server/hub.ts 分派语义）。
 
-本模块的「分派」指的是 EngineMode → 引擎实例的路由，不是会话级扇出
-（那是 M3 的 SessionHub，见设计文档 T07）。M1 仅注册 react 一路；
-plan_execute / multi_agent 返回明确「未实现」错误（T07 交付）。
+本模块的「分派」指的是 EngineMode → 引擎实例的路由，不是会话级事件扇出
+（那是 SessionHub，见 ``server/hub.py``）。M3 起三模式引擎全部注册
+（SessionService 装配），未注册的模式仍返回明确错误。
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from delta_agent_shared import AgentEvent, DeltaError, EngineMode, RunContext
 
 from .base import AgentEngine, RunInput
 
-#: 未实现模式的稳定错误码（T07 实现后移除对应分支）
+#: 未注册模式的稳定错误码
 ENGINE_NOT_IMPLEMENTED = "engine_not_implemented"
 
 
@@ -31,8 +31,5 @@ class EngineHub:
     ) -> AsyncIterator[AgentEvent]:
         engine = self._engines.get(mode)
         if engine is None:
-            raise DeltaError(
-                f"引擎模式 {mode} 未实现（M1 仅支持 react；plan_execute/multi_agent 属 T07）",
-                code=ENGINE_NOT_IMPLEMENTED,
-            )
+            raise DeltaError(f"引擎模式 {mode} 未注册", code=ENGINE_NOT_IMPLEMENTED)
         return engine.run(input, ctx)

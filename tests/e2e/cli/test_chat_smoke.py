@@ -145,3 +145,52 @@ def test_resume_list_sessions(e2e_env: dict[str, Path]) -> None:
     r = run_cli(["resume", "--list"], e2e_env, fake_provider="scripted", stdin="")
     assert r.returncode == 0
     assert "历史会话" in r.stdout
+
+
+# ── T07：三模式冒烟（验收 3）──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("mode_arg", "db_mode"), [("plan-execute", "plan_execute"), ("multi-agent", "multi_agent")]
+)
+def test_mode_scripted_smoke(
+    e2e_env: dict[str, Path], mode_arg: str, db_mode: str
+) -> None:
+    r = run_cli(
+        ["chat", "读取 note.txt 并总结", "--json", "--mode", mode_arg],
+        e2e_env,
+        fake_provider="scripted",
+    )
+    assert r.returncode == 0, f"stderr={r.stderr[:300]}"
+    report = parse_json_report(r.stdout)
+    assert report is not None
+    assert "E2E_FAKE_DONE" in str(report["result"])
+    # 规划/编排首轮收到 tool_call 而非 JSON → 回退单节点路径，工具照常执行
+    tool_calls = report["tool_calls"]
+    assert isinstance(tool_calls, list)
+    assert any(t["name"] == "read_file" for t in tool_calls)  # type: ignore[index]
+
+    db = e2e_env["home"] / ".delta-py" / "agent.db"
+    conn = sqlite3.connect(db)
+    try:
+        mode_row = conn.execute("SELECT mode FROM sessions LIMIT 1").fetchone()
+        assert mode_row is not None and mode_row[0] == db_mode
+        tasks = conn.execute("SELECT status FROM tasks").fetchall()
+        assert tasks and all(t[0] == "completed" for t in tasks)
+    finally:
+        conn.close()
+
+
+def test_mode_error_path_exit_1(e2e_env: dict[str, Path]) -> None:
+    r = run_cli(
+        ["chat", "任务", "--json", "--mode", "plan-execute"], e2e_env, fake_provider="error"
+    )
+    assert r.returncode == 1
+    report = parse_json_report(r.stdout)
+    assert report is not None and report["status"] == "failed"
+
+
+def test_mode_invalid_value_exit_1(e2e_env: dict[str, Path]) -> None:
+    r = run_cli(["chat", "任务", "--json", "--mode", "bogus"], e2e_env, fake_provider="scripted")
+    assert r.returncode == 1
+    assert "未知执行模式" in r.stderr

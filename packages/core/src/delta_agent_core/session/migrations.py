@@ -76,6 +76,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_messages_session_seq ON messages(session_id
 """
 
 
+# v3：Plan/Multi-Agent 任务表（T07，P0-10/11）。这是「tasks 表」（Plan 节点任务，
+# glossary §3），不是未来委派用的 worker_tasks 表（glossary §4，P1-16，禁止合并）。
+MIGRATION_V3_TASKS = """
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id),
+  seq INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT NOT NULL DEFAULT '',
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  status TEXT NOT NULL DEFAULT 'queued',
+  result TEXT,
+  error TEXT,
+  worker_id TEXT,
+  lease_expires_at TEXT,
+  heartbeat_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, seq);
+"""
+
+
 @dataclass(frozen=True)
 class Migration:
     """单条迁移：``version`` 即应用后的 user_version 值，SQL 必须幂等。"""
@@ -90,6 +114,7 @@ MIGRATIONS: list[Migration] = [
     # 并发 append 时 MAX+1 会算出重复 seq，UNIQUE 让冲突 loud fail（调用方重试），
     # 而不是静默错序
     Migration(version=2, name="messages-unique-session-seq", sql=MIGRATION_V2_MESSAGE_SEQ_UNIQUE),
+    Migration(version=3, name="plan-tasks-table", sql=MIGRATION_V3_TASKS),
 ]
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

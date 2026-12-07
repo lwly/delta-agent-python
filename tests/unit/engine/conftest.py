@@ -8,6 +8,7 @@ DELTA_FAKE_PROVIDER 机制（后者属 T05 CLI E2E）。
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,12 +17,16 @@ import pytest
 from delta_agent_core.context.budget import BudgetManager
 from delta_agent_core.context.compressor import ContextCompressor
 from delta_agent_core.engine import RunInput
+from delta_agent_core.engine.multi_agent import MultiAgentEngine
+from delta_agent_core.engine.plan_execute import PlanExecuteEngine
 from delta_agent_core.engine.react import ReactEngine
 from delta_agent_core.llm.provider import ChatRequest, LLMProvider, estimate_tokens_of
 from delta_agent_core.prompts.assembler import PromptAssembler
+from delta_agent_core.session.store import SessionStore
+from delta_agent_core.session.tasks import PlanTaskStore
 from delta_agent_core.tools.base import AgentTool, ToolContext, fail, ok
 from delta_agent_core.tools.registry import ToolRegistry
-from delta_agent_shared import Message, ModelInfo, StreamEvent
+from delta_agent_shared import Message, ModelInfo, RunContext, StreamEvent
 
 
 class EchoTool(AgentTool):
@@ -178,6 +183,78 @@ def hub_with_react(
     hub = EngineHub()
     hub.register("react", make_engine(provider))
     return hub, provider
+
+
+# ── T07：Plan/Multi-Agent 夹具 ────────────────────────────────────────────────
+
+
+@pytest.fixture
+async def tasks_store(tmp_path: Path) -> AsyncIterator[SessionStore]:
+    """真实文件会话库（tasks 表外键需要 sessions 行）。"""
+    store = await SessionStore.create(tmp_path / "t.db")
+    project = await store.create_project("demo", str(tmp_path / "proj"))
+    session = await store.create_session(project.id, title="t07")
+    store.fixture_ids = (project.id, session.id)  # type: ignore[attr-defined]
+    yield store
+    await store.close()
+
+
+@pytest.fixture
+def tasks(tasks_store: SessionStore) -> PlanTaskStore:
+    return PlanTaskStore(tasks_store.conn)
+
+
+@pytest.fixture
+def plan_ctx(tasks_store: SessionStore) -> Callable[[], RunContext]:
+    """RunContext 工厂：session_id 与 tasks_store 对齐（tasks 表外键约束）。"""
+    project_id, session_id = tasks_store.fixture_ids  # type: ignore[attr-defined]
+
+    def _make(mode: str = "plan_execute") -> RunContext:
+        return RunContext(session_id=session_id, project_id=project_id, mode=mode)  # type: ignore[arg-type]
+
+    return _make
+
+
+def _make_plan_like(
+    engine_cls: type,
+    provider: MockProvider,
+    tasks: PlanTaskStore,
+    registry: ToolRegistry,
+    assembler: PromptAssembler,
+    *,
+    budget: BudgetManager | None = None,
+    compressor: ContextCompressor | None = None,
+    **kwargs: Any,
+) -> Any:
+    return engine_cls(
+        provider=provider,
+        registry=registry,
+        assembler=assembler,
+        budget=budget or BudgetManager(),
+        compressor=compressor or ContextCompressor(window_tokens=10_000_000),
+        tasks=tasks,
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def make_plan_engine(
+    tasks: PlanTaskStore, registry: ToolRegistry, assembler: PromptAssembler
+) -> Callable[..., Any]:
+    def _make(provider: MockProvider, **kwargs: Any) -> Any:
+        return _make_plan_like(PlanExecuteEngine, provider, tasks, registry, assembler, **kwargs)
+
+    return _make
+
+
+@pytest.fixture
+def make_multi_engine(
+    tasks: PlanTaskStore, registry: ToolRegistry, assembler: PromptAssembler
+) -> Callable[..., Any]:
+    def _make(provider: MockProvider, **kwargs: Any) -> Any:
+        return _make_plan_like(MultiAgentEngine, provider, tasks, registry, assembler, **kwargs)
+
+    return _make
 
 
 async def collect(gen: AsyncIterator[Any]) -> list[Any]:

@@ -2,7 +2,8 @@
 
 本模块的「会话服务」指的是把 SessionStore（持久化）、EngineHub（分派）、
 Provider（LLM）与权限/预算装配成一个可对话会话的编排层，不是存储 CRUD
-（``store.py``）也不是 Web 侧扇出（SessionHub 属 T07）。
+（``store.py``）也不是 Web 侧扇出（SessionHub 见 ``server/hub.py``，本服务
+内置持有并在 send 时 register/publish/finish）。
 
 契约（core↔host 共享接口）：
 
@@ -42,10 +43,12 @@ from ..mcp.config import McpServerConfig, load_mcp_config
 from ..mcp.manager import McpManager
 from ..prompts.assembler import PromptAssembler
 from ..providers.resolver import resolve_provider
+from ..server.hub import SessionHub
 from ..tools.base import AskUserResponder, ConfirmResponder, ToolContext
 from ..tools.permissions import PermissionGateway, PermissionPolicy
 from ..tools.registry import ToolRegistry
 from .store import SessionRow, SessionStore
+from .tasks import PlanTaskStore
 
 _ENGINE_NOT_FOUND = "session_not_found"
 
@@ -84,6 +87,7 @@ class SessionService:
         registry: ToolRegistry | None = None,
         mcp_manager: McpManager | None = None,
         model: str = "",
+        mode: str = "react",
         max_turns: int = 50,
         token_budget: int = 200_000,
         cost_budget: float = 5.0,
@@ -97,10 +101,13 @@ class SessionService:
         self._registry = registry
         self._mcp_manager = mcp_manager
         self._model = model
+        self._session_mode = as_engine_mode(mode)
         self._max_turns = max_turns
         self._token_budget = token_budget
         self._cost_budget = cost_budget
         self._hubs: dict[str, EngineHub] = {}
+        #: 运行中会话注册表 + 事件扇出（host 侧经 service.hub.fanout 消费）
+        self.hub = SessionHub()
         #: 最近一次 send 是否触达预算硬停（供 CLI 决定退出码）
         self.budget_exhausted = False
 
@@ -170,7 +177,9 @@ class SessionService:
             if row is None or row.project_id != project_id:
                 raise DeltaError(f"会话不存在或不属于该项目: {session_id}", code=_ENGINE_NOT_FOUND)
             return SessionHandle(row)
-        row = await self.store.create_session(project_id, model=self._model)
+        row = await self.store.create_session(
+            project_id, model=self._model, mode=self._session_mode
+        )
         return SessionHandle(row)
 
     async def resume(self, session_id: str) -> SessionHandle:
@@ -197,6 +206,8 @@ class SessionService:
         if row is None:
             raise DeltaError(f"会话不存在: {session_id}", code=_ENGINE_NOT_FOUND)
         self.budget_exhausted = False
+        handle = SessionHandle(row)
+        self.hub.register(handle)
 
         await self.store.append_message(session_id, Message(role="user", content=input.text))
         # 引擎自行追加 user 消息（messages = [*history, user]），此处剔除刚落库的一条
@@ -243,43 +254,47 @@ class SessionService:
             pending_text = ""
             pending_calls = []
 
-        async for event in events:
-            # 轮次切换时 flush 上一轮的 assistant 消息（对齐引擎逐轮落库语义）
-            if event.turn is not None and event.turn != current_turn:
-                await flush_assistant()
-                current_turn = event.turn
-            if event.type == "text_delta" and event.text:
-                pending_text += event.text
-            elif event.type == "tool_call_start" and event.call is not None:
-                pending_calls.append(event.call)
-            elif event.type == "tool_result" and event.result is not None:
-                # 先 flush 持有 tool_calls 的 assistant 行，保证 DB 序列为
-                # assistant(tool_calls) → tool，resume 重放才符合 Provider 配对约束
-                await flush_assistant()
-                await self.store.append_message(
-                    session_id,
-                    Message(
-                        role="tool",
-                        content=event.result.output,
-                        tool_call_id=event.result.call_id,
-                    ),
-                )
-            elif event.type == "budget_warning":
-                self.budget_exhausted = (
-                    self.budget_exhausted or bool(event.used_pct and event.used_pct >= 1.0)
-                )
-            elif event.type == "usage_summary" and event.usage is not None:
-                await self.store.append_usage(
-                    session_id, event.turn or 0, event.usage, model=self._model
-                )
-            yield event
-        await flush_assistant()
+        try:
+            async for event in events:
+                # 轮次切换时 flush 上一轮的 assistant 消息（对齐引擎逐轮落库语义）
+                if event.turn is not None and event.turn != current_turn:
+                    await flush_assistant()
+                    current_turn = event.turn
+                if event.type == "text_delta" and event.text:
+                    pending_text += event.text
+                elif event.type == "tool_call_start" and event.call is not None:
+                    pending_calls.append(event.call)
+                elif event.type == "tool_result" and event.result is not None:
+                    # 先 flush 持有 tool_calls 的 assistant 行，保证 DB 序列为
+                    # assistant(tool_calls) → tool，resume 重放才符合 Provider 配对约束
+                    await flush_assistant()
+                    await self.store.append_message(
+                        session_id,
+                        Message(
+                            role="tool",
+                            content=event.result.output,
+                            tool_call_id=event.result.call_id,
+                        ),
+                    )
+                elif event.type == "budget_warning":
+                    self.budget_exhausted = (
+                        self.budget_exhausted or bool(event.used_pct and event.used_pct >= 1.0)
+                    )
+                elif event.type == "usage_summary" and event.usage is not None:
+                    await self.store.append_usage(
+                        session_id, event.turn or 0, event.usage, model=self._model
+                    )
+                self.hub.publish(session_id, event)
+                yield event
+            await flush_assistant()
+        finally:
+            # 消费方提前退出/异常也要收口注册表与订阅者流（GeneratorExit 亦覆盖）
+            self.hub.finish(session_id)
 
     async def _hub_for(self, row: SessionRow) -> EngineHub:
-        """按会话惰性构建引擎（会话级预算 N13）；plan_execute/multi_agent 由 hub 报未实现。"""
-        mode: EngineMode = as_engine_mode(row.mode)
+        """按会话惰性构建三模式引擎（会话级预算 N13；plan/multi 共享 PlanTaskStore）。"""
         hub = self._hubs.get(row.id)
-        if hub is None and mode == "react":
+        if hub is None:
             registry = self._registry
             if registry is None:
                 gateway = PermissionGateway(self._policy, confirm=self._confirm)
@@ -287,25 +302,58 @@ class SessionService:
                 registry.register_builtins()
             if self._mcp_manager is not None:
                 await self._mcp_manager.register_all_into(registry)
-            engine = ReactEngine(
-                provider=self.provider,
-                registry=registry,
-                assembler=PromptAssembler(),
-                budget=BudgetManager(
-                    token_budget=self._token_budget, cost_budget=self._cost_budget
-                ),
-                compressor=ContextCompressor(),
-                max_turns=self._max_turns,
-                model=self._model,
-            )
+            tasks = PlanTaskStore(self.store.conn)
+            # Plan/Multi-Agent 引擎在此惰性导入：engine 包 __init__ → multi_agent →
+            # session 包 → service 的模块级导入会成环（tasks 表存储被引擎引用）
+            from ..engine.multi_agent import MultiAgentEngine
+            from ..engine.plan_execute import PlanExecuteEngine
+
             hub = EngineHub()
-            hub.register("react", engine)
-            self._hubs[row.id] = hub
-        if hub is None:
-            raise DeltaError(
-                f"引擎模式 {mode} 未实现（M1 仅支持 react；plan_execute/multi_agent 属 T07）",
-                code="engine_not_implemented",
+            hub.register(
+                "react",
+                ReactEngine(
+                    provider=self.provider,
+                    registry=registry,
+                    assembler=PromptAssembler(),
+                    budget=BudgetManager(
+                        token_budget=self._token_budget, cost_budget=self._cost_budget
+                    ),
+                    compressor=ContextCompressor(),
+                    max_turns=self._max_turns,
+                    model=self._model,
+                ),
             )
+            hub.register(
+                "plan_execute",
+                PlanExecuteEngine(
+                    provider=self.provider,
+                    registry=registry,
+                    assembler=PromptAssembler(),
+                    budget=BudgetManager(
+                        token_budget=self._token_budget, cost_budget=self._cost_budget
+                    ),
+                    compressor=ContextCompressor(),
+                    tasks=tasks,
+                    max_turns=self._max_turns,
+                    model=self._model,
+                ),
+            )
+            hub.register(
+                "multi_agent",
+                MultiAgentEngine(
+                    provider=self.provider,
+                    registry=registry,
+                    assembler=PromptAssembler(),
+                    budget=BudgetManager(
+                        token_budget=self._token_budget, cost_budget=self._cost_budget
+                    ),
+                    compressor=ContextCompressor(),
+                    tasks=tasks,
+                    max_turns=self._max_turns,
+                    model=self._model,
+                ),
+            )
+            self._hubs[row.id] = hub
         return hub
 
 

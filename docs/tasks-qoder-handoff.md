@@ -674,6 +674,49 @@ class SessionHub:
 
 ---
 
+### T07（M3-Py，细化）Plan-Execute + Multi-Agent + 存储完备
+
+> 本节为 T07 粗粒度条目的开工再分解（2026-12-07，Qoder 追加）。设计文档未给出字段级定义的辅助类型（PlanNode/TaskStatus/租约超时等）按 §5.5 原则最小实现，差异记录在下方「决策口径」。
+
+#### 交付内容
+
+| 文件 | 职责要点 |
+|---|---|
+| `session/migrations.py` | 追加 v3 迁移 `plan-tasks-table`：tasks 表（id/session_id/seq/title/detail/depends_on_json/status/result/error/worker_id/lease_expires_at/heartbeat_at/attempts/created_at/updated_at + idx_tasks_session）。**红线：与未来 worker_tasks 表禁止合并** |
+| `session/tasks.py` | `TaskStatus` + `PlanNode`（pydantic）+ `PlanTaskStore`：create/list_nodes/get/claim/transition/heartbeat/recover_orphans/cancel_blocked；状态机 `queued→running→completed|failed|canceled`（另允许 queued→canceled、failed→queued 返工重排）；claim 竞争领取带租约与依赖门控（前序 completed 才可领，前序 failed/canceled 的节点自动级联取消） |
+| `engine/planning.py` | Plan/Multi-Agent 共享底座：`PLANNER_INSTRUCTION`（JSON 拆解指令）、`parse_plan_json`（宽松提取 JSON 数组）、`build_plan_nodes`（解析失败回退单节点）、`topo_layers`（Kahn 拓扑分层，环返回 None）、`stream_call`（规划/检查阶段 LLM 流式消费 + 用量/错误归集）、`NodeRunner`（节点执行：claim→租约→ReactEngine→transition→事件入队） |
+| `engine/plan_execute.py` | `PlanExecuteEngine`：轮前预算检查 → Planner 调用（text/thinking 透传、usage 入账）→ 节点落库 → 拓扑分层，同层节点 TaskGroup 并行（事件经队列合并透传，抑制节点级 done/usage_summary）→ 层间串行；节点失败则取消下游并 error 终止；收尾聚合 usage_summary + done |
+| `engine/multi_agent.py` | `MultiAgentEngine`：编排器拆解落库 → Worker Pool（默认 2 workers）竞争领取（claim + 心跳续租）并行执行 → 全部终态后检查者审阅（verdict fail 且轮次未满则按检查者新计划追加节点或重排 failed 节点返工）→ 收尾 |
+| `engine/mode_prompt.py` | 补全 plan_execute / multi_agent 两段模式提示词 |
+| `server/hub.py` | `SessionHub`：运行中会话注册表 + 事件扇出（subscribe/fanout/publish/finish；多订阅者各自队列；本模块的「扇出」指的是进程内事件广播，不是消息队列中间件） |
+| `engine/hub.py` | 未注册模式报错文案去掉「M1 仅支持 react」措辞（分派契约不变） |
+| `engine/__init__.py` | 导出 PlanExecuteEngine / MultiAgentEngine |
+| `session/service.py` | `_hub_for` 注册三引擎（共享 PlanTaskStore）；新增 `mode` 参数贯通 create_session；内置 SessionHub 并在 send 时 register/publish/finish |
+| CLI `commands/chat.py` + `runtime.py` | `--mode react/plan-execute/multi-agent`（RunOptions.mode → SessionService → sessions.mode 落库） |
+| `tests/unit/session/test_tasks.py` | 状态机合法/非法迁移、claim 依赖门控与竞争领取、租约/心跳、孤儿回收、级联取消 |
+| `tests/unit/engine/test_plan_execute.py` | 规划 JSON→DAG 分层并行、链式依赖传递断言、非 JSON 回退单节点、环检测、节点失败下游取消、事件流快照 |
+| `tests/unit/engine/test_multi_agent.py` | 编排器→Worker Pool 竞争领取（每节点恰执行一次）、检查者 pass/fail 闭环、返工重排 |
+| `tests/unit/server/test_session_hub.py` | register/publish/fanout/finish、多订阅者、结束后订阅即空流 |
+| `tests/e2e/cli/test_chat_smoke.py`（追加） | `--mode plan-execute` / `--mode multi-agent` scripted 冒烟（tasks 表 completed 断言）+ error 路径 |
+
+#### 决策口径（设计文档缺口的最小实现，如需变更回写本文档）
+
+- **PlanNode 字段**：id（create 时分配 uuid，调用方可预置）、session_id、seq（会话内 MAX+1）、title、detail、depends_on（**存节点 id 列表**，JSON 落库）、status、result、error、worker_id、lease_expires_at、heartbeat_at、attempts、created_at、updated_at。Planner 输出用**序号**引用依赖，由 `build_plan_nodes` 解析为 id。
+- **租约/心跳**：默认租约 120s（引擎可配）；claim 原子性用单条 `UPDATE … WHERE status='queued'` 的 rowcount 保证；心跳续租校验 worker 归属；`recover_orphans` 将过期 running 回收为 queued（P1-14 的 M3 骨架）。多 Agent Worker 执行期间按 lease/3 心跳；Plan-Execute 同步执行不设心跳循环。
+- **事件模型红线**：不新增 AgentEvent 类型（events.py 注释与设计文档 §7-1 红线）。规划/检查阶段复用 text_delta/thinking_delta，节点执行复用 ReactEngine 事件流（抑制节点级 done/usage_summary，由引擎收尾统一聚合发出），turn 沿用各阶段局部计数。
+- **简单任务路由**（F-14）：Planner 解析失败或产出单节点时天然退化为单节点直执行，不另设检测分支。
+- **检查者判定**：宽松解析——输出含 `"fail"` 判 fail，否则 pass（E2E FakeProvider 无文本输出时默认 pass）。
+- **fake provider 兼容**：scripted 剧情按历史是否含 tool 消息决定动作，Planner/编排器首轮会收到 tool_call 而非 JSON 文本，经「解析失败回退单节点」路径天然收敛，三模式冒烟零改动 FakeProvider。
+
+#### T07 验收标准
+
+1. `tests/unit/engine/`：plan-execute DAG 分层并行 + 链式依赖断言 + 事件快照；multi-agent Worker Pool 竞争领取（每节点恰一次）+ 检查者闭环。全绿。
+2. `tests/unit/session/test_tasks.py` 状态机/租约/心跳/孤儿全绿；tasks 表迁移编号延续 user_version（v3）。
+3. `DELTA_FAKE_PROVIDER` 三模式 E2E 冒烟回归通过；提示词 hash 缓存三模式全量生效。
+4. CLI `--mode` 三值贯通（DB sessions.mode 落库断言）；`ruff + mypy` 通过。
+
+---
+
 ## 3. 任务依赖图
 
 ```mermaid

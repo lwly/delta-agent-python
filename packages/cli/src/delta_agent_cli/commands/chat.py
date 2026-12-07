@@ -13,7 +13,7 @@ from delta_agent_shared import EXIT_GENERIC_ERROR, EXIT_OK, DeltaError
 from ..confirm_card import render_and_wait
 from ..headless import run_headless
 from ..repl import run_repl
-from ..runtime import RunOptions, create_service
+from ..runtime import RunOptions, create_service, normalize_mode
 from ..ui.renderer import StreamRenderer
 
 
@@ -58,8 +58,16 @@ def chat(
     yolo: Annotated[bool, typer.Option("--yolo", help="yolo 武装开关")] = False,
     max_cost: Annotated[float | None, typer.Option("--max-cost", help="会话成本预算 USD")] = None,
     max_turns: Annotated[int, typer.Option("--max-turns", help="轮次上限")] = 50,
+    mode: Annotated[
+        str, typer.Option("--mode", help="执行模式：react / plan-execute / multi-agent")
+    ] = "react",
 ) -> None:
     """与 agent 对话：带任务参数为一次性执行（--json 走 headless），否则进入 REPL。"""
+    try:
+        mode_value = normalize_mode(mode)
+    except DeltaError as exc:
+        typer.echo(_err_message(exc), err=True)
+        raise typer.Exit(EXIT_GENERIC_ERROR) from None
     opts = RunOptions(
         provider=provider,
         model=model or "",
@@ -68,6 +76,7 @@ def chat(
         max_cost=max_cost,
         max_turns=max_turns,
         project_root=os.getcwd(),
+        mode=mode_value,
     )
     exit_code = asyncio.run(_run(task, json_output, opts))
     if exit_code != EXIT_OK:

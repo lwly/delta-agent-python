@@ -29,13 +29,12 @@ async def test_react_dispatch_end_to_end(
     assert provider.calls and provider.calls[0].messages[0].content == "你好"
 
 
-def test_unimplemented_mode_rejected() -> None:
+def test_unregistered_mode_rejected() -> None:
     hub = EngineHub()
-    for mode in ("plan_execute", "multi_agent"):
-        with pytest.raises(DeltaError) as exc_info:
-            hub.dispatch(mode, None, make_ctx())  # type: ignore[arg-type]
-        assert exc_info.value.code == "engine_not_implemented"
-        assert "T07" in str(exc_info.value)
+    with pytest.raises(DeltaError) as exc_info:
+        hub.dispatch("multi_agent", None, make_ctx())  # type: ignore[arg-type]
+    assert exc_info.value.code == "engine_not_implemented"
+    assert "未注册" in str(exc_info.value)
 
 
 def test_unregistered_react_rejected() -> None:

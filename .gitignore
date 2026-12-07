@@ -24,3 +24,5 @@ htmlcov/
 *.db-wal
 *.db-shm
 secret.key
+# local working notes
+.workbuddy/

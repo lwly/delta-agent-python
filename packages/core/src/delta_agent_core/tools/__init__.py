@@ -13,7 +13,13 @@ from .base import (
     fail,
     ok,
 )
-from .permissions import TOOL_CAPABILITY, Decision, PermissionGateway, PermissionPolicy
+from .permissions import (
+    TOOL_CAPABILITY,
+    Decision,
+    PermissionGateway,
+    PermissionMode,
+    PermissionPolicy,
+)
 from .registry import McpServerConfig, ToolRegistry
 from .sandbox import (
     COMMAND_WHITELIST,
@@ -36,6 +42,7 @@ __all__ = [
     "PathSandbox",
     "PermissionGateway",
     "PermissionPolicy",
+    "PermissionMode",
     "ToolContext",
     "ToolDanger",
     "TodoItem",

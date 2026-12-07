@@ -22,6 +22,7 @@ from .base import AgentTool, ConfirmResponder, ConfirmResult, ToolContext
 from .sandbox import command_allowlist
 
 Capability = Literal["read", "write", "exec"]
+PermissionMode = Literal["plan", "default", "yolo"]
 
 #: 工具 → 能力档映射；未登记工具一律按最严格的 exec 处理（对齐 TS TOOL_CAPABILITY）
 TOOL_CAPABILITY: dict[str, Capability] = {
@@ -42,7 +43,7 @@ TOOL_CAPABILITY: dict[str, Capability] = {
 class PermissionPolicy(CamelModel):
     """权限策略（会话装配层注入；allowlist 为跨会话持久白名单）。"""
 
-    mode: Literal["plan", "default", "yolo"] = "default"
+    mode: PermissionMode = "default"
     allowlist: set[str] = Field(default_factory=set)
     #: yolo 双重开启标志：mode=yolo 且 armed 才真正进入 yolo 行为
     yolo_armed: bool = False

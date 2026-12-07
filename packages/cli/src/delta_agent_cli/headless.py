@@ -1,0 +1,95 @@
+"""headless 单发模式（T05 骨架，P1-06 完整协议属 T08）。
+
+本模块的「headless」指的是无终端交互的一次性任务执行（``--json`` 结构化报告），
+不是 Web host 的 serve 运行时。退出码骨架期仅 0（成功）/ 1（一般错误，
+含 error 事件与预算耗尽）；2–5 语义对齐 TS F-29 属 T08（N5 待确认）。
+
+无确认通道（fail-safe 自动拒绝）：headless 下 confirm 档工具不会被人工批准。
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+
+from delta_agent_core.engine.base import RunInput
+from delta_agent_core.session import SessionHandle, SessionService
+from delta_agent_shared import EXIT_GENERIC_ERROR, EXIT_OK, AgentEvent
+
+from .ui.renderer import StreamRenderer
+
+
+@dataclass
+class HeadlessReport:
+    """--json 结构化报告（骨架形态；完整字段协议属 T08/P1-06）。"""
+
+    status: str = "completed"
+    session_id: str = ""
+    result: str = ""
+    tool_calls: list[dict[str, str]] = field(default_factory=list)
+    usage: dict[str, float] = field(default_factory=dict)
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "status": self.status,
+                "session_id": self.session_id,
+                "result": self.result,
+                "tool_calls": self.tool_calls,
+                "usage": self.usage,
+            },
+            ensure_ascii=False,
+        )
+
+
+async def run_headless(
+    service: SessionService,
+    handle: SessionHandle,
+    text: str,
+    *,
+    json_output: bool = False,
+    renderer: StreamRenderer | None = None,
+) -> int:
+    """单发执行一次任务并返回退出码。
+
+    ``json_output=True`` 时不做终端渲染，结束后向 stdout 输出 JSON 报告
+    （stdout 属输出契约，日志走 stderr）。
+    """
+    report = HeadlessReport(session_id=handle.session_id)
+    stream = service.send(handle.session_id, RunInput(text=text))
+    try:
+        async for ev in stream:
+            _accumulate(ev, report)
+            if not json_output and renderer is not None:
+                renderer.handle(ev)
+    except Exception as exc:  # noqa: BLE001 — headless 收口：任何异常 → 退出码 1
+        report.status = "failed"
+        report.result = str(exc)
+        if json_output:
+            print(report.to_json())
+        return EXIT_GENERIC_ERROR
+
+    if json_output:
+        print(report.to_json())
+    if service.budget_exhausted or report.status == "failed":
+        return EXIT_GENERIC_ERROR
+    return EXIT_OK
+
+
+def _accumulate(ev: AgentEvent, report: HeadlessReport) -> None:
+    if ev.type == "text_delta" and ev.text:
+        report.result += ev.text
+    elif ev.type == "tool_call_start" and ev.call is not None:
+        report.tool_calls.append({"id": ev.call.id, "name": ev.call.name})
+    elif ev.type == "usage_summary" and ev.usage is not None:
+        report.usage = {
+            "input_tokens": ev.usage.input_tokens,
+            "output_tokens": ev.usage.output_tokens,
+            "cost": ev.usage.cost,
+        }
+    elif ev.type == "error":
+        report.status = "failed"
+        report.result = ev.error.message if ev.error else "unknown error"
+
+
+__all__ = ["HeadlessReport", "run_headless"]

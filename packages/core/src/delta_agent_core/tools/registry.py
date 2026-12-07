@@ -1,0 +1,212 @@
+"""ToolRegistry：登记 + 并行执行骨架（T03）。
+
+并发策略（对齐 TS registry.ts / P0-09）：
+- 全部调用经 ``asyncio.TaskGroup`` 并行执行，结果按输入顺序返回；
+- ``write_file`` / ``edit_file`` 按 per-file ``asyncio.Lock`` 互斥（同一文件的
+  两次写串行，不同文件并行）；
+- ``run_command`` 经全局 ``asyncio.Semaphore(2)`` 限流；
+- 工具抛出的任何异常封装为 ``ToolResult(ok=False)``（自愈约定，供 T04 引擎
+  回喂 Observation），绝不向上传播中断主循环。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+from typing import Any
+
+from delta_agent_shared.errors import DeltaError
+from delta_agent_shared.types import ConfirmRequest, ToolCall, ToolResult, ToolSpec
+
+from .base import AgentTool, ToolContext
+from .permissions import PermissionGateway
+
+#: run_command 全局并发上限（P0-09 机制 M1 落地骨架，技术方案 §4.2）
+CMD_CONCURRENCY = 2
+
+_WRITE_MUTEX_TOOLS = frozenset({"write_file", "edit_file"})
+
+
+@dataclass
+class McpServerConfig:
+    """M1 占位结构：真实字段（transport/command/args 等）属 T06 MCP 桥接。"""
+
+    name: str = ""
+
+
+class ToolRegistry:
+    """工具注册表 + 统一执行入口（内置与后续 MCP 桥接共用）。"""
+
+    def __init__(self, gateway: PermissionGateway | None = None) -> None:
+        self._tools: dict[str, AgentTool] = {}
+        self._file_locks: dict[str, asyncio.Lock] = {}
+        self._cmd_sem = asyncio.Semaphore(CMD_CONCURRENCY)
+        self.gateway = gateway
+
+    def register_builtins(self) -> None:
+        """注册全部 MVP 内置工具（11 个）。"""
+        from .builtin import register_builtins as _register_builtins
+
+        _register_builtins(self)
+
+    def attach_mcp(self, cfg: McpServerConfig) -> None:
+        """M1 预留签名：MCP 桥接实现属 T06。"""
+        raise NotImplementedError("MCP 桥接未实现（属 T06）")
+
+    def register(self, tool: AgentTool) -> None:
+        if tool.name in self._tools:
+            raise DeltaError(f"tool already registered: {tool.name}")
+        self._tools[tool.name] = tool
+
+    def get(self, name: str) -> AgentTool | None:
+        return self._tools.get(name)
+
+    def names(self) -> list[str]:
+        return list(self._tools)
+
+    def definitions(self) -> list[ToolSpec]:
+        """工具声明清单（供 Provider tools 参数序列化，schema 需可 JSON 序列化）。"""
+        return [
+            ToolSpec(name=t.name, description=t.description, parameters=t.schema)
+            for t in self._tools.values()
+        ]
+
+    async def execute_all(self, calls: list[ToolCall], ctx: ToolContext) -> list[ToolResult]:
+        """并行执行一批调用，结果按输入顺序返回（TaskGroup 语义）。"""
+        results: list[ToolResult | None] = [None] * len(calls)
+
+        async def run_one(index: int, call: ToolCall) -> None:
+            results[index] = await self._execute_one(call, ctx)
+
+        async with asyncio.TaskGroup() as tg:
+            for index, call in enumerate(calls):
+                tg.create_task(run_one(index, call))
+        out: list[ToolResult] = []
+        for r in results:
+            # _execute_one 全量捕获，运行期不会为 None（防御性收口）
+            if r is None:  # pragma: no cover
+                raise DeltaError("registry internal error: missing result")
+            out.append(r)
+        return out
+
+    async def _execute_one(self, call: ToolCall, ctx: ToolContext) -> ToolResult:
+        try:
+            return await self._execute_one_inner(call, ctx)
+        except Exception as exc:  # noqa: BLE001 — 自愈约定：异常封装为 ok=False
+            error_code = exc.code if isinstance(exc, DeltaError) else str(exc)
+            return ToolResult(
+                call_id=call.id,
+                ok=False,
+                output=f"tool {call.name} crashed: {exc}",
+                error=error_code,
+            )
+
+    async def _execute_one_inner(self, call: ToolCall, ctx: ToolContext) -> ToolResult:
+        tool = self._tools.get(call.name)
+        if tool is None:
+            return ToolResult(
+                call_id=call.id,
+                ok=False,
+                output=f"unknown tool: {call.name}. Available: {', '.join(self.names())}",
+                error="unknown_tool",
+            )
+
+        args = self._parse_args(call)
+        if args is None:
+            return ToolResult(
+                call_id=call.id,
+                ok=False,
+                output=f"invalid arguments for {call.name}: arguments is not valid JSON object",
+                error="invalid_args",
+            )
+        missing = [k for k in tool.schema.get("required", []) if k not in args]
+        if missing:
+            return ToolResult(
+                call_id=call.id,
+                ok=False,
+                output=f"invalid arguments for {call.name}: missing required: {', '.join(missing)}",
+                error="invalid_args",
+            )
+
+        # 权限判定 + 确认流（挂起-恢复）
+        confirm_reason: str | None = None
+        if self.gateway is not None:
+            verdict = self.gateway.check(tool, args, ctx)
+            if verdict.action == "deny":
+                return ToolResult(
+                    call_id=call.id,
+                    ok=False,
+                    output=verdict.reason or "permission denied",
+                    error="permission_denied",
+                )
+            needs_confirm = verdict.action == "confirm"
+            confirm_reason = verdict.reason
+        else:
+            # 未注入网关时保持历史行为：confirm / yolo_only 档工具每次确认
+            # （yolo_only 无档位降级逻辑，MCP 外部工具接入 T06 前的兜底防线）
+            needs_confirm = tool.danger in ("confirm", "yolo_only")
+        if needs_confirm:
+            if self.gateway is not None:
+                decision = await self.gateway.request_confirm(call, reason=confirm_reason)
+            else:
+                decision = await ctx.confirm(
+                    ConfirmRequest(
+                        id=call.id,
+                        tool=call.name,
+                        args=args,
+                        reason=confirm_reason or f"工具 {call.name} 属高危操作，需要确认",
+                    )
+                )
+            if not decision.approved:
+                suffix = f"：{decision.reason}" if decision.reason else ""
+                return ToolResult(
+                    call_id=call.id,
+                    ok=False,
+                    output=f"用户拒绝了该操作{suffix}。请调整方案或询问用户。",
+                    error="rejected_by_user",
+                )
+            if decision.args is not None:
+                args = decision.args
+                # 确认编辑后的参数复验 required（防止编辑误删字段被工具兜底值覆盖）
+                edited_missing = [k for k in tool.schema.get("required", []) if k not in args]
+                if edited_missing:
+                    return ToolResult(
+                        call_id=call.id,
+                        ok=False,
+                        output=(
+                            f"invalid arguments for {call.name} after confirm edit: "
+                            f"missing required: {', '.join(edited_missing)}"
+                        ),
+                        error="invalid_args",
+                    )
+
+        result = await self._dispatch(call.name, tool, args, ctx)
+        result.call_id = call.id
+        return result
+
+    async def _dispatch(
+        self, name: str, tool: AgentTool, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
+        if name == "run_command":
+            async with self._cmd_sem:
+                return await tool.execute(args, ctx)
+        if name in _WRITE_MUTEX_TOOLS:
+            key = str(args.get("path", ""))
+            # 锁表随不同 path 增长，会话生命周期内不回收（量级 = 用户写过的
+            # 不同文件数，微泄漏可忽略；跨会话不共享，进程退出即释放）
+            lock = self._file_locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                return await tool.execute(args, ctx)
+        return await tool.execute(args, ctx)
+
+    @staticmethod
+    def _parse_args(call: ToolCall) -> dict[str, Any] | None:
+        raw = (call.arguments or "").strip()
+        if not raw:
+            return {}
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        return value if isinstance(value, dict) else None

@@ -81,13 +81,21 @@ async def run_repl(
     renderer = StreamRenderer(con)
     con.print(f"[bold]delta-py[/bold] 会话 [dim]{handle.session_id[:8]}…[/dim]（/help 查看命令）")
 
+    # F-27 SessionStart（fire-and-forget；钩子失败不影响会话）
+    if service.hooks is not None and service.hooks.has("SessionStart"):
+        asyncio.ensure_future(
+            service.hooks.emit(
+                "SessionStart", session_id=handle.session_id, project_id=handle.project_id
+            )
+        )
+
     pending = first_text
     while True:
         try:
             text = pending if pending is not None else con.input("[bold green]›[/bold green] ")
         except (EOFError, KeyboardInterrupt):
             con.print("\n[dim]再见[/dim]")
-            return
+            break
         pending = None
 
         text = text.strip()
@@ -96,7 +104,7 @@ async def run_repl(
         if text.startswith("/"):
             if text in ("/exit", "/quit"):
                 con.print("[dim]再见[/dim]")
-                return
+                break
             if text == "/help":
                 con.print(_SLASH_HELP)
                 continue
@@ -109,7 +117,7 @@ async def run_repl(
                 await _slash_changes(con, service, handle.session_id)
                 continue
             if text.startswith("/rollback"):
-                arg = text[len("/rollback"):].strip()
+                arg = text[len("/rollback") :].strip()
                 before_id: int | None = None
                 if arg:
                     try:
@@ -124,8 +132,15 @@ async def run_repl(
 
         renderer.console.print()
         try:
-            async for ev in service.send(handle.session_id, RunInput(text=text)):
-                renderer.handle(ev)
+            try:
+                async for ev in service.send(handle.session_id, RunInput(text=text)):
+                    renderer.handle(ev)
+            finally:
+                # F-27 Stop：每轮任务结束（含异常/中断）触发
+                if service.hooks is not None and service.hooks.has("Stop"):
+                    await service.hooks.emit(
+                        "Stop", session_id=handle.session_id, project_id=handle.project_id
+                    )
         except DeltaError as exc:
             renderer.render_error(exc.message)
         except (KeyboardInterrupt, asyncio.CancelledError):
@@ -134,6 +149,12 @@ async def run_repl(
             con.print("\n[yellow]已中断（本轮可能未完整落库）[/yellow]")
             continue
         # 预算耗尽不退出 REPL：用户可继续追问（预算随会话累加，由引擎轮前守卫兜底）
+
+    # F-27 SessionEnd：会话退出（正常退出路径统一落到此处）
+    if service.hooks is not None and service.hooks.has("SessionEnd"):
+        await service.hooks.emit(
+            "SessionEnd", session_id=handle.session_id, project_id=handle.project_id
+        )
 
 
 __all__ = ["run_repl"]

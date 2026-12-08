@@ -77,6 +77,7 @@ def resume(
         max_cost=max_cost,
         max_turns=max_turns,
         project_root=os.getcwd(),
+        interactive=not list_sessions,
     )
     exit_code = asyncio.run(_run(session_id, list_sessions, opts))
     if exit_code != 0:

@@ -18,6 +18,7 @@ from delta_agent_shared.types import CamelModel, ConfirmRequest, ToolResult
 
 from ..changes.store import FileChangeStore
 from ..experts.parser import AgentMember, ExpertPackage
+from ..hooks.manager import HookManager
 from ..memory.store import MemoryStore
 from ..skills.layered import SkillState
 
@@ -81,6 +82,20 @@ class BackgroundTaskChannel(Protocol):
     async def kill_all(self) -> int: ...
 
 
+@runtime_checkable
+class SandboxChannel(Protocol):
+    """沙箱执行通道的结构化视图（SandboxRuntime 及各裸执行器满足该协议）。
+
+    用 Protocol 而非直接 import sandbox.runtime：tools.base 被 sandbox 层
+    （executor 懒导入 run_shell）单向引用，反向模块级 import 会构成循环。
+    鸭子类型保证 SandboxRuntime 结构满足即注入可用（T12）。
+    """
+
+    async def run(self, command: str, opts: Any) -> Any: ...
+
+    def badge(self) -> Any: ...
+
+
 class TodoItem(CamelModel):
     """todo_write 共享待办项。"""
 
@@ -128,6 +143,10 @@ class ToolContext(CamelModel):
     subagent_depth: int = 0
     #: 本轮已发起的团队成员委派次数（task 工具单轮委派 ≤8 计数）
     team_delegations: int = 0
+    #: Hook 系统（T12 F-27；registry PreToolUse/PostToolUse 消费，None = 未接入）
+    hooks: HookManager | None = None
+    #: 沙箱执行通道（T12 F-30；run_command 消费，None = 历史直跑行为）
+    sandbox: SandboxChannel | None = None
     #: 当前会话绑定的专家系统提示词（T11 P1-17；Expert 层注入，None = 未绑定）
     expert: str | None = None
     #: 团队专家包（T11 P1-17；task 工具按成员委派消费。子代理 ctx **不传成员**

@@ -67,9 +67,7 @@ def _kill_group(proc: asyncio.subprocess.Process) -> None:
             pass
 
 
-async def run_shell(
-    command: str, cwd: str, timeout_ms: int, abort: asyncio.Event
-) -> ShellOutcome:
+async def run_shell(command: str, cwd: str, timeout_ms: int, abort: asyncio.Event) -> ShellOutcome:
     """经 ``/bin/sh -c`` 执行命令；超时或 abort 时进程组强杀并收集已有输出。"""
     try:
         proc = await asyncio.create_subprocess_shell(
@@ -154,17 +152,56 @@ class RunCommandTool(AgentTool):
         except SandboxError as e:
             return fail(str(e))
         if coerce_bool(args.get("run_in_background")):
+            # F-30：沙箱模式下不走后台（v1 限制，对齐 TS exec.ts 设计 §5）
+            if ctx.sandbox is not None:
+                return fail(
+                    "沙箱模式下暂不支持后台执行（run_in_background），请同步运行或关闭沙箱",
+                    "background_unsupported_in_sandbox",
+                )
             return await self._spawn_background(command, str(cwd), args, ctx)
         timeout = min(
             MAX_TIMEOUT_MS,
             coerce_int(args.get("timeout"), ctx.default_timeout_ms or DEFAULT_CMD_TIMEOUT_MS),
         )
+        sandbox = ctx.sandbox
+        if sandbox is not None:
+            return await self._via_sandbox(command, str(cwd), timeout, sandbox, ctx)
         outcome = await run_shell(command, str(cwd), timeout, ctx.abort)
         if outcome.aborted:
             return fail("命令已被中止（abort 信号）", "aborted")
         text = trim_output(outcome)
         succeeded = outcome.code == 0 and not outcome.timed_out
         return ok(text) if succeeded else fail(text)
+
+    async def _via_sandbox(
+        self,
+        command: str,
+        cwd: str,
+        timeout: int,
+        sandbox: Any,
+        ctx: ToolContext,
+    ) -> ToolResult:
+        """F-30：``ctx.sandbox.run()`` 后端（Local/Docker/Seatbelt/Runtime 同接口）。
+
+        - denied 直接回传 diagnostic（不走 trimOutput）
+        - 其余沿用 trimOutput + hints；Z1/Z3：只有显式启用或隔离模式才有 meta.sandbox
+        """
+        from ...sandbox.types import SandboxRunOptions
+
+        r = await sandbox.run(
+            command, SandboxRunOptions(cwd=cwd, timeout_ms=timeout, abort=ctx.abort)
+        )
+        if r.denied:
+            return fail(r.diagnostic or "[sandbox] 命令未执行")
+        outcome = ShellOutcome(code=r.code, stdout=r.stdout, stderr=r.stderr, timed_out=r.timed_out)
+        text = trim_output(outcome)
+        if r.hints:
+            text += "\n" + "\n".join(r.hints)
+        meta = {"sandbox": r.sandbox.as_dict()} if r.sandbox is not None else None
+        succeeded = r.code == 0 and not r.timed_out
+        if succeeded:
+            return ok(text, meta=meta)
+        return fail(text)
 
     async def _spawn_background(
         self, command: str, cwd: str, args: dict[str, Any], ctx: ToolContext
@@ -182,8 +219,7 @@ class RunCommandTool(AgentTool):
         timeout_note = ""
         if args.get("timeout") is not None:
             timeout_note = (
-                "\n注意：timeout 参数对后台模式无效（后台任务不超时，"
-                "可随时用 kill 收口）。"
+                "\n注意：timeout 参数对后台模式无效（后台任务不超时，可随时用 kill 收口）。"
             )
         preview = task.tail(MAX_BG_PREVIEW)
         text = (

@@ -45,12 +45,20 @@ from ..engine.subagent import SubagentRunner
 from ..experts.store import ExpertStore
 from ..git.run import GitOutcome, current_branch, suggest_branch_name
 from ..git.worktree import WorktreeManager, worktree_path_for
+from ..hooks.manager import HookManager
 from ..llm.provider import LLMProvider
 from ..mcp.config import McpServerConfig, load_mcp_config
 from ..mcp.manager import McpManager
 from ..memory.store import MemoryStore
 from ..prompts.assembler import PromptAssembler
 from ..providers.resolver import resolve_provider
+from ..sandbox.config import load_sandbox_config
+from ..sandbox.runtime import (
+    SandboxConfirmDegrade,
+    SandboxRuntime,
+    SandboxRuntimeDeps,
+    create_sandbox_runtime,
+)
 from ..server.hub import SessionHub
 from ..skills.layered import SkillState
 from ..tools.base import AskUserResponder, ConfirmResponder, ToolContext
@@ -106,6 +114,7 @@ class SessionService:
         token_budget: int = 200_000,
         cost_budget: float = 5.0,
         expert: str | None = None,
+        interactive: bool = False,
     ) -> None:
         self.store = store
         self.provider = provider
@@ -122,6 +131,8 @@ class SessionService:
         self._cost_budget = cost_budget
         #: 新会话绑定的专家包名（T11 P1-17；None = 不绑定，切换专家=新建会话）
         self._expert_name = expert
+        #: 交互式入口（T12：TUI/Web true、headless false → 沙箱降级 ask ≡ deny）
+        self._interactive = interactive
         self._hubs: dict[str, EngineHub] = {}
         #: 会话级子代理运行器（T11 P1-10；task 工具经 ToolContext.subagent 消费）
         self._subagents: dict[str, SubagentRunner] = {}
@@ -139,6 +150,15 @@ class SessionService:
         self._aborts: dict[str, asyncio.Event] = {}
         #: 最近一次 send 是否触达预算硬停（供 CLI 决定退出码）
         self.budget_exhausted = False
+        #: F-27 Hook 系统（T12）：两级 hooks.json 加载，失败降级为无钩子（永不影响主流程）
+        self.hooks: HookManager | None = None
+        try:
+            self.hooks = HookManager.load(project_root)
+        except Exception as exc:  # noqa: BLE001 — hook 配置损坏不阻塞会话启动
+            logger.warning("hooks 配置加载失败，本次会话无钩子: %s", exc)
+        #: F-30 沙箱 runtime（T12）：按会话缓存；执行器构造期固化 project_root，
+        #: worktree 切换后以新工作根重建实例（D8，T09 留尾联动）
+        self._sandboxes: dict[str, SandboxRuntime] = {}
 
     @classmethod
     async def create(
@@ -206,9 +226,7 @@ class SessionService:
         project = await self.store.create_project(project_name, root_path)
         return project.id
 
-    async def open_session(
-        self, project_id: str, session_id: str | None = None
-    ) -> SessionHandle:
+    async def open_session(self, project_id: str, session_id: str | None = None) -> SessionHandle:
         """取已有会话（校验存活）或新建会话行。
 
         新建时按 ``expert`` 构造参数绑定专家（T11 P1-17）：team 型专家强制
@@ -265,6 +283,50 @@ class SessionService:
         """运行中禁切守卫：分支/worktree/提交操作在会话运行期间拒绝。"""
         if session_id in self.hub.running_sessions():
             raise DeltaError("会话正在运行中，禁止切换分支/工作树", code=_SESSION_RUNNING)
+
+    def _sandbox_for(
+        self, session_id: str, project_id: str, work_root: str
+    ) -> SandboxRuntime | None:
+        """F-30 沙箱 runtime（按会话缓存；工作根变化重建）。
+
+        缺省（未显式配置 sandbox.json）返回 None = 历史行为（golden 对齐，
+        run_command 不经沙箱包裹）。
+        """
+        cached = self._sandboxes.get(session_id)
+        if cached is not None and cached.deps.project_root == work_root:
+            return cached
+        resolved = load_sandbox_config(work_root)
+        if not resolved.explicit:
+            return None
+        runtime = create_sandbox_runtime(
+            SandboxRuntimeDeps(
+                project_root=work_root,
+                session_id=session_id,
+                project_id=project_id,
+                interactive=self._interactive,
+                resolved=resolved,
+                confirm_degrade=self._sandbox_confirm_degrade(),
+                on_notice=lambda n: logger.warning("[sandbox] %s: %s", n.kind, n.detail),
+                on_warning=lambda m: logger.warning("%s", m),
+            )
+        )
+        self._sandboxes[session_id] = runtime
+        return runtime
+
+    def _sandbox_confirm_degrade(self) -> SandboxConfirmDegrade | None:
+        """D9：降级确认走**独立通道**——不复用 ctx.confirm，避免 allow_session
+        污染「本会话免确认 run_command」的权限语义。"""
+        confirm = self._confirm
+        if confirm is None:
+            return None
+        from delta_agent_shared.types import ConfirmRequest
+
+        async def _confirm_degrade(req: Any) -> Any:
+            return await confirm(
+                ConfirmRequest(id=req.id, tool=req.tool, args=req.args, reason=req.reason)
+            )
+
+        return _confirm_degrade
 
     async def _notify(self, session_id: str, text: str) -> None:
         """系统提示注入：role=user「（系统提示：…）」（禁 system，对齐 TS）。"""
@@ -362,6 +424,13 @@ class SessionService:
         # 会话工作根 = 持久字段（worktree 挂载）每 run 前解析；目录缺失回退主工作区
         work_root = await self.resolve_work_root(session_id)
 
+        # F-27：hook 命令 cwd 跟随工作根（T09 留尾联动）
+        if self.hooks is not None:
+            self.hooks.rebind_root(work_root)
+        # F-30：沙箱 runtime（T09 留尾联动）——执行器构造期固化 project_root，
+        # 工作根变化必须以新根重建实例，不可原地改写（D8）
+        sandbox = self._sandbox_for(session_id, row.project_id, work_root)
+
         # 引擎/子代理运行器按会话惰性构建（先于 tool_ctx：runner/expert 注入）
         hub = await self._hub_for(row)
 
@@ -391,6 +460,8 @@ class SessionService:
             subagent=self._subagents.get(session_id),
             expert=expert_text,
             expert_team=expert_team,
+            hooks=self.hooks,
+            sandbox=sandbox,
             **tool_ctx_kwargs,
         )
         if expert_pkg is not None and tool_ctx.skills is not None:
@@ -449,8 +520,8 @@ class SessionService:
                         ),
                     )
                 elif event.type == "budget_warning":
-                    self.budget_exhausted = (
-                        self.budget_exhausted or bool(event.used_pct and event.used_pct >= 1.0)
+                    self.budget_exhausted = self.budget_exhausted or bool(
+                        event.used_pct and event.used_pct >= 1.0
                     )
                 elif event.type == "usage_summary" and event.usage is not None:
                     await self.store.append_usage(
@@ -496,9 +567,7 @@ class SessionService:
             if self._mcp_manager is not None:
                 await self._mcp_manager.register_all_into(registry)
             tasks = PlanTaskStore(self.store.conn)
-            budget = BudgetManager(
-                token_budget=self._token_budget, cost_budget=self._cost_budget
-            )
+            budget = BudgetManager(token_budget=self._token_budget, cost_budget=self._cost_budget)
             # Plan/Multi-Agent 引擎在此惰性导入：engine 包 __init__ → multi_agent →
             # session 包 → service 的模块级导入会成环（tasks 表存储被引擎引用）
             from ..engine.multi_agent import MultiAgentEngine

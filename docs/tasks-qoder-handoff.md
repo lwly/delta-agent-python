@@ -924,6 +924,17 @@ class SessionHub:
 
 **设计文档章节引用**：TS PRD.md L148、docs/prd-f30-container-sandbox.md、docs/design-f30-container-sandbox.md。
 
+#### T12 实施备注（2026-12-08）
+
+- 交付文件超出六文件清单的部分（同 T11 先例）：`sandbox/seatbelt.py`（SBPL profile 生成 + SeatbeltExecutor + SeatbeltProbe）、`sandbox/docker_cli.py`（DockerCli 端口 + 真实实现 + DockerResult）、`sandbox/__init__.py`（re-export）、测试护栏 `tests/unit/sandbox/fake_docker.py`。sandbox/ 实际共 9 个源文件（config/probe/args/plan/executor/runtime/types/seatbelt/docker_cli）。
+- `ctx.sandbox` 注入口径：TS 从不注入（hub.ts 仅 D8 注释），Python 按 T12 契约**仅在 sandbox.json 显式配置时**注入（resolved.explicit，session/service.py `_sandbox_for`），缺省 None=历史行为 golden 对齐。工作根切换时按 `deps.project_root == work_root` 判断重建（T09 留尾联动已落地）。
+- `ctx.hooks` 始终注入（HookManager.load 失败降级 None 不阻断）；PreToolUse 位于 required 校验后、权限判定前；PostToolUse 经 `asyncio.ensure_future` 旁路异步（TS 同口径，测试轮询等待）。
+- Hook payload 增加 `timestamp`（UTC ISO，TS 契约字段）；`blocked = (not timed_out) and exit_code == 2`；stderr 收集上限 8192。
+- 沙箱通道类型用 `SandboxChannel` Protocol（仅 run/badge 两个方法）——pydantic CamelModel 字段要求 runtime_checkable 且**不能含数据成员**（`mode: str` 会导致 schema 构建失败，已踩坑修正）。SandboxRuntime / LocalExecutor / DockerExecutor / SeatbeltExecutor 均满足该形状，测试可任选注入。
+- D9 落地：降级确认走 `SandboxConfirmRequest`（variant=sandbox_degrade）独立通道，session 层把 `self._confirm` 包一层转 ConfirmRequest，不复用 allow_session 权限语义。
+- CLI `delta-py sandbox status`：探测不可用时退出码 1（验收口径）；`enable` 写用户级 sandbox.json（校验 mode ∈ seatbelt/docker/local）。
+- 测试落位：tests/unit/hooks（18 例，对齐 TS 17 例口径 + timestamp 增量）、tests/unit/sandbox（98 例：args/config/probe/plan/seatbelt/executor/runtime + DELTA_TEST_DOCKER=1 门控 integration）。注意 pytest 无 __init__.py 目录下测试文件 basename 必须全局唯一——sandbox 侧配置测试命名 `test_sandbox_config.py`（与 tests/unit/shared/test_config.py 冲突规避）。
+
 ---
 
 ### T13（M4-Py 后续，细化）后台运维：cron 定时任务 + 桌面通知 + 用量报告（P1-08 + P1-23 + P1-12）

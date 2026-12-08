@@ -143,7 +143,7 @@ def create_app(
         nonlocal created
         if created is None:
             created = await SessionService.create(
-                project_root=project_root, confirm=_web_confirm
+                project_root=project_root, confirm=_web_confirm, interactive=True
             )
         app.state.service = created
         app.state.api = ReadOnlyApi(created.store)
@@ -170,6 +170,13 @@ def create_app(
                 pass
         except Exception as exc:  # noqa: BLE001 — 后台 run 失败仅记日志
             logger.warning("后台 run 失败 session=%s: %s", session_id, exc)
+        finally:
+            # F-27 Stop：每次 run 结束（含失败）触发
+            if svc.hooks is not None and svc.hooks.has("Stop"):
+                try:
+                    await svc.hooks.emit("Stop", session_id=session_id)
+                except Exception:  # noqa: BLE001 — 生命周期钩子绝不影响主流程
+                    pass
 
     @app.get("/api/health")
     async def health() -> dict[str, bool]:
@@ -180,6 +187,11 @@ def create_app(
         svc = app.state.service
         project_id = await svc.ensure_project(body.project_root)
         handle = await svc.open_session(project_id)
+        # F-27 SessionStart（fire-and-forget；钩子失败不影响建会话）
+        if svc.hooks is not None and svc.hooks.has("SessionStart"):
+            asyncio.ensure_future(
+                svc.hooks.emit("SessionStart", session_id=handle.session_id, project_id=project_id)
+            )
         return {"sessionId": handle.session_id, "projectId": project_id, "mode": handle.mode}
 
     @app.get("/api/projects/{project_id}/sessions")
@@ -218,9 +230,7 @@ def create_app(
         fut = pending_confirms.get(body.request_id)
         if fut is None or fut.done():
             raise HTTPException(status_code=404, detail="确认请求不存在或已恢复")
-        fut.set_result(
-            ConfirmResult(approved=body.approved, reason=body.reason, args=body.args)
-        )
+        fut.set_result(ConfirmResult(approved=body.approved, reason=body.reason, args=body.args))
         return {"ok": True}
 
     @app.get("/api/search")
@@ -337,9 +347,7 @@ def create_app(
         }
 
     @app.delete("/api/sessions/{session_id}/background-tasks")
-    async def kill_background_tasks(
-        session_id: str, task_id: str | None = None
-    ) -> dict[str, Any]:
+    async def kill_background_tasks(session_id: str, task_id: str | None = None) -> dict[str, Any]:
         svc = _get_service()
         if await svc.store.get_session(session_id) is None:
             raise HTTPException(status_code=404, detail="会话不存在")
@@ -426,9 +434,7 @@ def create_app(
                     status_code=400, detail="无 Router 会话：请先 POST /router 创建"
                 )
             router_session_id = router_sessions[0].id
-        elif (
-            await svc.store.get_session(router_session_id)
-        ) is None:
+        elif (await svc.store.get_session(router_session_id)) is None:
             raise HTTPException(status_code=404, detail="Router 会话不存在")
         task_id = await dispatcher.enqueue(
             project_id=project_id,

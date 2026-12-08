@@ -1,0 +1,123 @@
+"""F-30 容器级沙箱（T12）：Seatbelt 主后端 + Docker 可选 + 三档降级链。
+
+``SandboxRuntime`` 实现 ``ctx.sandbox`` 注入接口；测试可注入任一裸执行器或
+FakeDockerCli（test helpers）。
+"""
+
+from .args import (
+    build_docker_run_args,
+    container_name,
+    container_workdir,
+    normalize_mount_source,
+    passthrough_env_names,
+    redact_argv,
+    relative_cwd_of,
+    resolve_timezone,
+)
+from .config import (
+    MODE_ORDER,
+    NETWORK_ORDER,
+    assert_safe_workspace_root,
+    check_enforce,
+    load_sandbox_config,
+    merge_sandbox_layers,
+    normalize_sandbox_layer,
+    realpath_or,
+    update_user_sandbox_mode,
+)
+from .docker_cli import DockerCli, DockerResult, RealDockerCli, local_docker_env, real_docker_cli
+from .executor import DockerExecutor, LocalExecutor, build_hints
+from .plan import build_unavailable_message, resolve_execution_plan, unavailable_image_label
+from .probe import DockerProbe, classify_probe_result, probe_docker
+from .runtime import (
+    SandboxConfirmRequest,
+    SandboxRuntime,
+    SandboxRuntimeDeps,
+    create_sandbox_runtime,
+)
+from .seatbelt import (
+    SEATBELT_EXEC,
+    RealSeatbeltCli,
+    SeatbeltExecutor,
+    SeatbeltProbe,
+    build_seatbelt_hints,
+    build_seatbelt_profile,
+    classify_seatbelt_probe,
+    real_seatbelt_cli,
+)
+from .types import (
+    DEFAULT_SANDBOX_IMAGE,
+    ExecutionPlan,
+    ResolvedSandboxConfig,
+    SandboxBadge,
+    SandboxConfig,
+    SandboxExecResult,
+    SandboxMeta,
+    SandboxMode,
+    SandboxNetwork,
+    SandboxNotice,
+    SandboxPathError,
+    SandboxProbeResult,
+    SandboxRunOptions,
+    SandboxUnavailableError,
+)
+
+__all__ = [
+    "DEFAULT_SANDBOX_IMAGE",
+    "MODE_ORDER",
+    "NETWORK_ORDER",
+    "SEATBELT_EXEC",
+    "DockerCli",
+    "DockerExecutor",
+    "DockerProbe",
+    "DockerResult",
+    "ExecutionPlan",
+    "LocalExecutor",
+    "RealDockerCli",
+    "RealSeatbeltCli",
+    "ResolvedSandboxConfig",
+    "SandboxBadge",
+    "SandboxConfig",
+    "SandboxConfirmRequest",
+    "SandboxExecResult",
+    "SandboxMeta",
+    "SandboxMode",
+    "SandboxNetwork",
+    "SandboxNotice",
+    "SandboxPathError",
+    "SandboxProbeResult",
+    "SandboxRunOptions",
+    "SandboxRuntime",
+    "SandboxRuntimeDeps",
+    "SandboxUnavailableError",
+    "assert_safe_workspace_root",
+    "build_docker_run_args",
+    "build_hints",
+    "build_seatbelt_hints",
+    "build_seatbelt_profile",
+    "build_unavailable_message",
+    "check_enforce",
+    "classify_probe_result",
+    "classify_seatbelt_probe",
+    "container_name",
+    "container_workdir",
+    "create_sandbox_runtime",
+    "load_sandbox_config",
+    "local_docker_env",
+    "merge_sandbox_layers",
+    "normalize_mount_source",
+    "normalize_sandbox_layer",
+    "passthrough_env_names",
+    "probe_docker",
+    "real_docker_cli",
+    "real_seatbelt_cli",
+    "realpath_or",
+    "redact_argv",
+    "relative_cwd_of",
+    "resolve_execution_plan",
+    "resolve_timezone",
+    "SeatbeltExecutor",
+    "SeatbeltProbe",
+    "unavailable_image_label",
+    "update_user_sandbox_mode",
+]

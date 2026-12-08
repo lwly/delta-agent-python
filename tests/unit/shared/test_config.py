@@ -68,6 +68,8 @@ def test_files_registry_complete() -> None:
         "plugin_trust": "plugin-trust.json",
         "agent_md": "agent.md",
         "skills": "skills",
+        "hooks": "hooks.json",
+        "sandbox": "sandbox.json",
     }
     assert FILES == expected
 

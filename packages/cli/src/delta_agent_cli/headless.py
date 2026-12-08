@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 
@@ -76,6 +77,13 @@ async def run_headless(
     """
     report = HeadlessReport(session_id=handle.session_id)
     try:
+        # F-27 SessionStart（fire-and-forget；headless 钩子失败不影响执行）
+        if service.hooks is not None and service.hooks.has("SessionStart"):
+            asyncio.ensure_future(
+                service.hooks.emit(
+                    "SessionStart", session_id=handle.session_id, project_id=handle.project_id
+                )
+            )
         stream = service.send(handle.session_id, RunInput(text=text))
         async for ev in stream:
             _accumulate(ev, report)
@@ -84,16 +92,32 @@ async def run_headless(
     except KeyboardInterrupt:
         report.status = "interrupted"
         report.error_code = "interrupted"
+        exit_code = EXIT_INTERRUPTED
         if json_output:
             print(report.to_json())
-        return EXIT_INTERRUPTED
+        return exit_code
     except Exception as exc:  # noqa: BLE001 — 会话编排异常 → 退出码 1
         report.status = "failed"
         report.result = str(exc)
         report.error_code = "generic_error"
+        exit_code = EXIT_GENERIC_ERROR
         if json_output:
             print(report.to_json())
-        return EXIT_GENERIC_ERROR
+        return exit_code
+    finally:
+        # F-27 Stop + SessionEnd：headless run 起止（ Stop 先于 SessionEnd）
+        if service.hooks is not None:
+            try:
+                if service.hooks.has("Stop"):
+                    await service.hooks.emit(
+                        "Stop", session_id=handle.session_id, project_id=handle.project_id
+                    )
+                if service.hooks.has("SessionEnd"):
+                    await service.hooks.emit(
+                        "SessionEnd", session_id=handle.session_id, project_id=handle.project_id
+                    )
+            except Exception:  # noqa: BLE001 — 生命周期钩子绝不影响退出码
+                pass
 
     if service.budget_exhausted:
         report.status = "budget_exhausted"

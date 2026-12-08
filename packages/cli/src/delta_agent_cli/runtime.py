@@ -30,6 +30,8 @@ class RunOptions:
     mode: str = "react"
     #: 绑定专家包名（T11；None = 不绑定，切换专家=新建会话）
     expert: str | None = None
+    #: 交互式入口（T12 F-30：REPL/Web true、headless false → 沙箱降级 ask ≡ deny）
+    interactive: bool = False
 
 
 #: CLI 连字符形态 → EngineMode（DB 落库 snake_case）
@@ -80,6 +82,7 @@ async def create_service(
         kwargs["cost_budget"] = opts.max_cost
     if opts.expert is not None:
         kwargs["expert"] = opts.expert
+    kwargs["interactive"] = opts.interactive
     service = await SessionService.create(provider_id=opts.provider, **kwargs)  # type: ignore[arg-type]
     return service
 

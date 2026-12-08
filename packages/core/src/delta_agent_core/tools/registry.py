@@ -139,28 +139,49 @@ class ToolRegistry:
                 error="invalid_args",
             )
 
-        # 权限判定 + 确认流（挂起-恢复）
-        confirm_reason: str | None = None
-        if self.gateway is not None:
-            verdict = self.gateway.check(tool, args, ctx)
-            if verdict.action == "deny":
+        # F-27 PreToolUse 钩子：在权限判定**之前**（可阻断，exit 2 → stderr 作为拒绝原因回传）
+        hooks = ctx.hooks
+        if hooks is not None and hooks.has("PreToolUse", call.name):
+            verdict = await hooks.pre_tool_use(
+                call.name,
+                args,
+                session_id=ctx.session_id,
+                project_id=ctx.project_id,
+            )
+            if verdict.blocked:
+                suffix = f"：{verdict.reason}" if verdict.reason else ""
                 return ToolResult(
                     call_id=call.id,
                     ok=False,
-                    output=verdict.reason or "permission denied",
+                    output=(
+                        f"PreToolUse 钩子拦截了该操作{suffix}。"
+                        "请调整方案（如修改目标路径/命令）或跳过。"
+                    ),
+                    error="hook_blocked",
+                )
+
+        # 权限判定 + 确认流（挂起-恢复）
+        confirm_reason: str | None = None
+        if self.gateway is not None:
+            decision = self.gateway.check(tool, args, ctx)
+            if decision.action == "deny":
+                return ToolResult(
+                    call_id=call.id,
+                    ok=False,
+                    output=decision.reason or "permission denied",
                     error="permission_denied",
                 )
-            needs_confirm = verdict.action == "confirm"
-            confirm_reason = verdict.reason
+            needs_confirm = decision.action == "confirm"
+            confirm_reason = decision.reason
         else:
             # 未注入网关时保持历史行为：confirm / yolo_only 档工具每次确认
             # （yolo_only 无档位降级逻辑，MCP 外部工具接入 T06 前的兜底防线）
             needs_confirm = tool.danger in ("confirm", "yolo_only")
         if needs_confirm:
             if self.gateway is not None:
-                decision = await self.gateway.request_confirm(call, reason=confirm_reason)
+                gate_decision = await self.gateway.request_confirm(call, reason=confirm_reason)
             else:
-                decision = await ctx.confirm(
+                gate_decision = await ctx.confirm(
                     ConfirmRequest(
                         id=call.id,
                         tool=call.name,
@@ -168,16 +189,16 @@ class ToolRegistry:
                         reason=confirm_reason or f"工具 {call.name} 属高危操作，需要确认",
                     )
                 )
-            if not decision.approved:
-                suffix = f"：{decision.reason}" if decision.reason else ""
+            if not gate_decision.approved:
+                suffix = f"：{gate_decision.reason}" if gate_decision.reason else ""
                 return ToolResult(
                     call_id=call.id,
                     ok=False,
                     output=f"用户拒绝了该操作{suffix}。请调整方案或询问用户。",
                     error="rejected_by_user",
                 )
-            if decision.args is not None:
-                args = decision.args
+            if gate_decision.args is not None:
+                args = gate_decision.args
                 # 确认编辑后的参数复验 required（防止编辑误删字段被工具兜底值覆盖）
                 edited_missing = [k for k in tool.schema.get("required", []) if k not in args]
                 if edited_missing:
@@ -193,7 +214,32 @@ class ToolRegistry:
 
         result = await self._dispatch(call.name, tool, args, ctx)
         result.call_id = call.id
+        self._fire_post_tool_use(call.name, args, result, ctx)
         return result
+
+    def _fire_post_tool_use(
+        self, name: str, args: dict[str, Any], result: ToolResult, ctx: ToolContext
+    ) -> None:
+        """F-27 PostToolUse 钩子：旁路记录，不阻塞、不改变结果（fire-and-forget）。"""
+        hooks = ctx.hooks
+        if hooks is None or not hooks.has("PostToolUse", name):
+            return
+        session_id = ctx.session_id
+        project_id = ctx.project_id
+
+        async def _dispatch_hook() -> None:
+            try:
+                await hooks.post_tool_use(
+                    name,
+                    args,
+                    {"ok": result.ok, "output": result.output, "error": result.error},
+                    session_id=session_id,
+                    project_id=project_id,
+                )
+            except Exception:  # noqa: BLE001 — 旁路钩子绝不影响主流程
+                pass
+
+        asyncio.ensure_future(_dispatch_hook())
 
     async def _dispatch(
         self, name: str, tool: AgentTool, args: dict[str, Any], ctx: ToolContext
@@ -240,9 +286,7 @@ class RestrictedRegistry(ToolRegistry):
         read_only: bool = True,
         gateway: PermissionGateway | None = None,
     ) -> None:
-        super().__init__(
-            gateway=gateway or PermissionGateway(PermissionPolicy(mode="plan"))
-        )
+        super().__init__(gateway=gateway or PermissionGateway(PermissionPolicy(mode="plan")))
         self._parent = parent
         for name in dict.fromkeys(allowed):
             if read_only and TOOL_CAPABILITY.get(name, "exec") != "read":

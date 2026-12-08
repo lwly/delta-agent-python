@@ -81,6 +81,7 @@ def chat(
         project_root=os.getcwd(),
         mode=mode_value,
         expert=expert,
+        interactive=task is None,
     )
     exit_code = asyncio.run(_run(task, json_output, opts))
     if exit_code != EXIT_OK:

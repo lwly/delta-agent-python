@@ -20,10 +20,12 @@ FILES: dict[str, str] = {
     "models": "models.json",
     "mcp": "mcp.json",
     "cron": "cron.json",
+    "hooks": "hooks.json",
+    "sandbox": "sandbox.json",
     "db": "agent.db",
     "secret_key": "secret.key",
     "plugin_trust": "plugin-trust.json",  # 远期
-    # 项目级 <root>/.delta-py/（mcp.json / models.json 同名复用）
+    # 项目级 <root>/.delta-py/（mcp.json / models.json / hooks.json / sandbox.json 同名复用）
     "agent_md": "agent.md",
     "skills": "skills",
 }

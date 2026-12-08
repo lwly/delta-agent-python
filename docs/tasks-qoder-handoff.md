@@ -127,9 +127,9 @@ delta-agent-python/
 
 ---
 
-## 2. 任务列表（T01–T08）
+## 2. 任务列表（T01–T15）
 
-> T01–T05 为 M1-Py 的可直接开工任务；T06–T08 为 M2/M3/M4 粗粒度阶段任务，**开工前需再分解**（届时产出对应批次的细化章节，追加于本文档）。
+> T01–T05 为 M1-Py 的可直接开工任务；T06–T08 为 M2/M3/M4 粗粒度阶段任务，T09–T15 为 M4-Py 后续批次（P1-07~24，2026-12-08 用户拍板 7 批方案）。各批次开工前需再分解（届时产出对应批次的细化章节，追加于本文档）。
 
 ---
 
@@ -723,7 +723,7 @@ class SessionHub:
 
 #### 拍板记录（2026-12-08，用户确认）
 
-- **批次范围**：核心六项 P1-01（Web host 后端链路）+ P1-02（记忆）+ P1-03（Skills）+ P1-04（检索）+ P1-05（回放）+ P1-06（headless 完整协议）。P1-07～P1-24（容器沙箱/cron/变更管理/Hook/TUI 等）**不在本批次**，后续按需分批实施。
+- **批次范围**：核心六项 P1-01（Web host 后端链路）+ P1-02（记忆）+ P1-03（Skills）+ P1-04（检索）+ P1-05（回放）+ P1-06（headless 完整协议）。P1-07～P1-24（容器沙箱/cron/变更管理/Hook/TUI 等）**不在本批次**——已于 2026-12-08 拍板为后续 7 批 T09–T15（见下方细化章节）。
 - **N8**：host 先交付 API+SSE 后端链路；`static.py` 为占位（返回说明页），`packages/web` 前端形态后续拍板，本批次不建。
 
 #### 交付内容
@@ -773,6 +773,253 @@ class SessionHub:
 
 ---
 
+### T09（M4-Py 后续，细化）变更与隔离：文件变更管理 + git 分支/Worktree 会话隔离（P1-09 + P1-20）
+
+> 本节为 P1-09（F-24 文件变更管理）与 P1-20（F-37 git 分支/worktree 会话隔离）的批次细化（2026-12-08，Qoder 追加，用户拍板 7 批方案）。P1-20 依赖 P1-09（变更基准随工作根），故同批。对齐 TS 版 PRD.md L145/L158 与 prd-f37-git-worktree.md。
+
+#### 交付内容
+
+| 文件（相对 `packages/core/src/delta_agent_core/`，另注明者除外） | 职责要点 |
+|---|---|
+| `session/migrations.py` | 追加 v6 `file_changes` 表（id/session_id/tool/path/path_abs/before/after/created_at/rolled_back + idx）；v7 sessions 增 `worktree_path`/`worktree_branch` 列。**编号延续 user_version** |
+| `changes/store.py` | `FileChangeStore`：写前自动快照 checkpoint（before/after 落库）；会话级 diff 汇总；`rollback_to(session_id, project_root, before_id=None)` 一键回滚任意检查点（含后续变更按序回退，逐条标记 rolled_back） |
+| `changes/git_policy.py` | git 集成三档提交策略 off/suggest/auto + 建分支建议（子进程 15s 超时、结构化 {ok, reason} 不抛） |
+| `git/worktree.py` | `WorktreeManager`：列分支/checkout/`git worktree add·list·remove·prune`/脏检查（全 subprocess 15s 超时，结构化结果不抛）；目录约定 `../<repo>.worktrees/delta-<sid8>`（仓库外防嵌套） |
+| `session/service.py` | 会话工作根=持久字段 + 每 run 前解析 `resolve_work_root(session)`；运行中禁切守卫；worktree 目录缺失回退主工作区；注入系统提示用 **role=user「（系统提示：…）」（禁 system，对齐 TS）** |
+| `tools/builtin/{write_file,edit_file}.py` | execute 前经 `ctx.changes: FileChangeStore | None` 快照（None 直通保持现行为，对齐 ToolContext 可选注入模式） |
+| host `app.py`（packages/host） | `GET/POST /api/sessions/{id}/git|branches|checkout|worktree`（运行中 409，git 失败 200 {ok:false}） |
+| CLI `commands/changes.py` + `main.py` | `delta-py changes <session_id>`（diff 汇总）/ `delta-py rollback <session_id> [--to ID]`；`/changes` `/rollback` REPL 命令 |
+| `tests/unit/changes/`、`tests/unit/git/` | 快照/回滚往返（写→快照→回滚→文件恢复）、git 三档策略、worktree add 幂等/移除拒脏/prune（**临时真实 git 仓库**）；host 端点 409/200{ok:false} |
+
+#### 决策口径（如需变更回写本文档）
+
+- 快照保留绝对路径辅助字段（path_abs），相对路径以**当前工作根**解析（F-37 要求，回滚/切分支联动基准）。
+- 脏工作区禁 checkout，**不自动 stash**；worktree add 不查脏。
+- 沙箱根重建依赖 P1-07（T12）：本批次沙箱未接入，sandbox 执行器构造期固化 projectRoot 的联动项记录在案，T12 落地时补。
+- 隔离红线：表/文件均在 Python 自有库（.delta-py），TS 版 file_changes 数据不复用。
+
+#### T09 验收标准
+
+1. 快照/回滚往返单测全绿；git 三档提交策略断言；worktree 全生命周期（真实 git 仓库）通过。
+2. host 端点：运行中禁切 409、git 失败 200 {ok:false}；CLI `changes`/`rollback` 冒烟。
+3. 回归全绿（pytest/ruff/mypy）+ 隔离红线 grep。
+
+**设计文档章节引用**：TS PRD.md L145/L158、docs/design-f37-git-worktree.md、本文档 §1.4 隔离红线。
+
+---
+
+### T10（M4-Py 后续，细化）后台执行链：会话内后台命令 + 可靠恢复 + 委派任务（P1-15 + P1-14 + P1-16）
+
+> 本节为 P1-15（F-54 后台命令）、P1-14（F-15b 可靠恢复）、P1-16（F-58 Router/Worker）的批次细化（2026-12-08，Qoder 追加）。F-58 依赖 F-54；F-15b 是 T07 tasks 表的语义完备化。对齐 TS 版 prd-f54-background-tasks.md / design-f58-router-worker.md / agent-modes-design §6。**红线：F-54/F-58 均不复用 tasks 表**（污染 recover_orphans 语义）。
+
+#### 交付内容
+
+| 文件 | 职责要点 |
+|---|---|
+| `session/background.py` | `BackgroundTaskManager` 进程级单例（hub+host 共用），**纯内存不落 SQLite**：spawn 直连 ShellAdapter（不走 sandbox，后台执行沙箱明确拒绝）；状态机 running→done/failed/killed（killed_by_user 优先）；输出尾 50k 环形收集；每会话完成记录封顶 30；`kill_all`（serve dispose 调用）；进程组清理（POSIX `start_new_session`，Windows DETACHED_PROCESS） |
+| `tools/builtin/run_command.py` | 增 `run_in_background`/`description` 参数：返回 `bg_*` 句柄（meta 带 id）；confirm 流**不放宽** |
+| `tools/builtin/task_output.py` | 新工具 `task_output`（safe 只读，查后台任务输出；第 16 个内置工具） |
+| `session/tasks.py`（T07 完备化） | 租约/心跳常量对齐 TS（60s/15s）；启动孤儿扫描（running 且租约过期→queued，retries+1）；**checkpoint 幂等重试**（重试先回滚/跳过已完成文件变更，消费 T09 FileChangeStore）；会话删除级联 canceled + AbortSignal 传播 |
+| `router/`（types/store/dispatcher/preflight/ledger.py） | Router=kind='router' 会话（工具收窄 `{dispatch_task, task_status}` + 固定 plan 档）；Worker=每任务临时独立会话（`worker_session_id` 唯一句柄、终态封存）；并发上限 `maxConcurrentWorkers=3`；`build_router_ledger` 4k token 预算裁剪（needs_decision/interrupt 永不裁）；看门狗三级（L1 提醒用 `hub.peek_running`——**不复用 isRunning 以免顺手 reap**；L2 越界立即 kill 不重试；L3 只标记不 steer）；`pump_digest` 先标记 delivered_at 后 send 防自激 |
+| `session/migrations.py` | v8 `worker_tasks` 表（goal/acceptance/executor/permission_mode/status 七态/depends_on_json/artifacts_json/result_summary/failure_kind/decision_json/attempt）+ `task_inbox` 表（severity silent/batch/interrupt）。v9 usage 表增 `model`/`created_at` 列 + 索引（**P1-12 的迁移随本批提前落地**，报告聚合归 T13）。**红线：worker_tasks 与 tasks 禁止合并** |
+| `engine/hub.py` / `server/hub.py` | `SessionHub.peek_running()`（不触发孤儿回收的只读探查） |
+| host `app.py` + `server/api.py` | `GET/DELETE /api/sessions/{id}/background-tasks`（跨会话 404、未装配 501）；`GET/POST /api/projects/{id}/router|worker-tasks|inbox` |
+| CLI `commands/dispatch.py` | `delta-py dispatch "目标" [--executor PROVIDER_ID]`（创建 Router 会话并驱动 pump 循环；Python 版无 TUI，host API 为主、CLI 为最小入口） |
+| `tests/unit/session/test_background.py`、`test_tasks.py`（追加）、`tests/unit/router/`、`tests/unit/host/`（追加） | bg 状态机/输出环/kill；孤儿扫描+checkpoint 幂等（写→崩溃模拟→重试回滚断言）；Router 认领/并发上限/台账裁剪/看门狗三级/pump 防抖；v8/v9 迁移三路径 |
+
+#### 决策口径（如需变更回写本文档）
+
+- F-54 与 F-15b 表边界为红线：后台命令进程内存态，引擎任务才入 tasks 表；worker_tasks 独立第三表。
+- F-58 费用口径拆分（billing per executor）依赖 usage.model 列——迁移（v9）随本批落地，聚合报告归 T13。
+- Worker 执行器与 sessions.model 同值；外部 CLI 只能当 Worker（外部 Agent 注册属 P2 不做）。
+- 隔离红线：TS 版 `.delta/` 一切路径改 `.delta-py/`。
+
+#### T10 验收标准
+
+1. 后台命令：状态机/尾 50k 环形/kill（含进程组清理）/封顶 30 全绿；run_command 后台参数冒烟。
+2. P1-14：孤儿扫描、租约/心跳、checkpoint 幂等重试（回滚断言）全绿。
+3. Router/Worker：认领原子性、并发上限 3、台账 4k 裁剪、看门狗三级、pump 防抖全绿。
+4. host 端点 + CLI dispatch 冒烟；回归全绿 + 隔离红线 grep。
+
+**设计文档章节引用**：TS PRD.md L131/L147/L149、docs/agent-modes-design.md §6、docs/design-f58-router-worker.md、TS prd-f54-background-tasks.md。
+
+---
+
+### T11（M4-Py 后续，细化）子代理与专家：task 工具 + 专家库（P1-10 + P1-17）
+
+> 本节为 P1-10（F-26 子代理即工具）与 P1-17（F-39 专家库）的批次细化（2026-12-08，Qoder 追加）。专家三层发现复用 T08 skills/layered；task 工具是第 16 个内置工具（区别于 Multi-Agent 的引擎级编排）。对齐 TS 版 PRD.md L147、prd-f39-experts.md + design-f39-experts.md。
+
+#### 交付内容
+
+| 文件 | 职责要点 |
+|---|---|
+| `tools/builtin/task.py` | `task` 工具（danger: read 档）：子代理复用 ReactEngine 主循环（预算/压缩/自愈同源）；**三隔离**——上下文隔离（独立消息循环、历史不落主会话）、工具隔离（`RestrictedRegistry` 只读白名单 read_file/list_dir/glob_search/grep_search/web_fetch/todo_write + plan 权限模式双保险）、成本隔离（独立 BudgetManager，用量回写父预算保口径）；深度上限 `MAX_SUBAGENT_DEPTH=1`（子代理不可再派生）；无确认流（ask 自动应答）；最终汇报截 4000 字回填，meta 带 turns/tool_calls/usage |
+| `experts/parser.py` | expert 包协议宽容解析 + errors[] 不抛：包根 `expert.json`（name/version/expert_type agent\|team/agent_name/agents[]/display_name{en,zh}/profession/skills≤3·4k/tools 白名单/members + team_info lead 恰 1）+ `agents/*.md`（frontmatter + 正文即系统提示词） |
+| `experts/store.py` | 三层发现（用户级 `~/.delta-py/experts/` < 项目级 `<root>/.delta-py/experts/`，同名后者覆盖，复用 skills/layered 机制）；`policy.restrict_registry` 白名单只减不增 |
+| `prompts/layers.py` | 专家段=静态段新 expert 层（tools 之后）；**ASSEMBLER_VERSION bump 保缓存前缀失效**；正文 6000 字截断 |
+| `session/migrations.py` | v10 sessions 增 `expert`/`expert_type` 列；切换专家=新建会话；team 强制 react；包已删降级无专家 |
+| `tools/builtin/task.py`（扩展） | `agent` 参数做团队成员委派：深度上限 1、成员数≤6、单轮委派≤8、成员确认继承父通道、plan 下成员只读降级、`ctx.expert_team` 不传成员 |
+| CLI `commands/expert.py` + `main.py` | `delta-py expert list/show`；chat/run 增 `--expert NAME` |
+| `tests/unit/tools/test_task_tool.py`、`tests/unit/experts/` | 回填/只读强制不落盘/未注入降级/深度上限/脚本耗尽（对齐 TS 7 例口径）；包解析/白名单交集/预置技能/成员委派/绑定降级 |
+
+#### 决策口径（如需变更回写本文档）
+
+- 子代理 token 配额预留/释放（TS F-31 §11 的 60k 配额与 reserveTokens）随本批移植，预算口径与父会话费用一致。
+- expert 包落 `.delta-py/experts/`（TS 版 `~/.delta/experts` 的隔离红线改写）。
+- 专家段新增使提示词静态前缀变化：ASSEMBLER_VERSION 必须 bump（无专家会话不受影响）。
+
+#### T11 验收标准
+
+1. task 工具 7 例口径单测全绿（回填/只读/降级/深度上限）。
+2. expert 包解析容错（errors[] 不抛）、三层覆盖、team 委派（成员≤6/深度 1/plan 降级）全绿。
+3. ASSEMBLER_VERSION 缓存失效断言；CLI `--expert` 三端贯通冒烟；回归全绿。
+
+**设计文档章节引用**：TS PRD.md L147、docs/prd-f39-experts.md、docs/design-f39-experts.md、本文档 §1.4。
+
+---
+
+### T12（M4-Py 后续，细化）执行防线：Hook 系统 + 容器级沙箱（P1-11 + P1-07）
+
+> 本节为 P1-11（F-27 Hook）与 P1-07（F-30 容器沙箱）的批次细化（2026-12-08，Qoder 追加）。两者都在工具执行路径上（Hook 在权限判定前、沙箱包裹 exec/write），故同批。对齐 TS 版 PRD.md L148、prd-f30-container-sandbox.md + design-f30-container-sandbox.md。
+
+#### 交付内容
+
+| 文件 | 职责要点 |
+|---|---|
+| `hooks/manager.py` | 配置 `~/.delta-py/hooks.json` < `.delta-py/hooks.json`（两级都执行，用户先项目后）；`{hooks:[{event, tool?, command, timeout_ms?}]}`；事件 PreToolUse/PostToolUse/SessionStart/SessionEnd/Stop；JSON 事件上下文写钩子 stdin（event/session_id/project_id/tool/args/result）；**退出码语义逐字保留**：PreToolUse exit 2=阻断（stderr 回喂模型 `hook_blocked` 引导调整方案），其余非 0 与超时=告警放行；PostToolUse/生命周期仅记录永不影响主流程；永不 throw |
+| `tools/registry.py`（接线） | PreToolUse 在**权限判定之前**；PostToolUse 旁路异步；生命周期三端触发（CLI chat 每轮 finally / host / headless run 起止） |
+| CLI `commands/hooks.py` | `delta-py hooks` 查看配置；钩子输出走 CLI stderr 告警口 |
+| `sandbox/`（config/probe/args/plan/executor/runtime.py） | **Seatbelt（macOS sandbox-exec）为主后端**、Docker 可选：`docker version` 探测四类 reason + 30s TTL 单飞；argv **有序数组**（禁 shell:true）；降级链 `resolve_execution_plan` 纯函数；配置 `~/.delta-py/sandbox.json` < `.delta-py/sandbox.json` 逐字段 merge，mounts 等敏感键**整层硬拒**，enforce 偏序「只能更严」 |
+| `tools/base.py` + `run_command.py` | 经 `ctx.sandbox: SandboxExecutor | None` 可选注入包裹 exec；缺省=历史行为（golden 对齐） |
+| CLI `commands/sandbox.py` | `delta-py sandbox status/pull/gc/enable/disable`；显式指定 docker 但不可用时退出码 1 |
+| `tests/unit/hooks/`、`tests/unit/sandbox/` | 加载合并/匹配/阻断/payload/超时/注册表集成（对齐 TS 17 例口径）；FakeDockerCli 断言 argv 逐段与清理序列（kill→rm -f 顺序）；Seatbelt profile 生成；降级链纯函数表驱动；integration 用 `DELTA_TEST_DOCKER=1` 门控 |
+
+#### 决策口径（如需变更回写本文档）
+
+- 事件模型红线：hook 阻断回喂为文本 Observation，**不新增 AgentEvent**。
+- Seatbelt 仅 macOS；Linux 无 Seatbelt 时仅 Docker 后端可用；无可用后端=历史行为直执行（不阻塞）。
+- Windows 不提供容器后端（TS 同口径）；跨平台 spawn 惯例沿用 shell 层。
+- T09 留尾：沙箱执行器构造期固化 projectRoot，worktree 切换后必须重建实例（本批补联动）。
+
+#### T12 验收标准
+
+1. Hook：exit 2 阻断回喂 `hook_blocked`、告警放行、payload 契约、超时、两级合并全绿（17 例口径）。
+2. 沙箱：argv 逐段断言、降级链纯函数、配置 merge 硬拒/enforce 偏序全绿；`DELTA_TEST_DOCKER=1` 可选 integration。
+3. E2E 冒烟回归 + 回归全绿 + 隔离红线 grep。
+
+**设计文档章节引用**：TS PRD.md L148、docs/prd-f30-container-sandbox.md、docs/design-f30-container-sandbox.md。
+
+---
+
+### T13（M4-Py 后续，细化）后台运维：cron 定时任务 + 桌面通知 + 用量报告（P1-08 + P1-23 + P1-12）
+
+> 本节为 P1-08（F-22 cron）、P1-23（F-33 桌面通知）、P1-12（F-31 用量费用报告）的批次细化（2026-12-08，Qoder 追加）。cron 执行复用 T08 headless 内核与退出码协议；通知/报告均零新增依赖。对齐 TS 版 prd-f22b-cron-workbuddy-ui.md + design-f22-cron.md、prd-f31-cost-report.md + design-f31-cost-report.md、prd-f33-desktop-notify.md。
+
+#### 交付内容
+
+| 文件 | 职责要点 |
+|---|---|
+| `cron/parse.py` | 5 字段 cron 表达式 + `@` 别名；dom/dow OR 语义；解析错误明细 |
+| `cron/store.py` | `~/.delta-py/cron.json`（jobs[]：id/name/cron/prompt/cwd/enabled/max_cost_usd/next_run_at/running_since 锁/last_run/runs≤20）；**运行锁 CAS**（token=pid:epochMs:rand，重读校验，残留>24h 视崩溃）；tmp+rename 原子写；执行后**逐项合并落盘**非整份覆盖；坏 JSON 拒写 |
+| `cron/runner.py` + `scheduler.py` + `spawn_executor.py` | 执行=spawn 子进程隔离：`delta-py run -p <prompt> --json`（完整重装配置，复用 headless 退出码协议）；tick 调度；`serve` 缺省托管调度器（auto/off + `DELTA_CRON_DISABLE_AUTOTICK`） |
+| CLI `commands/cron.py` + `main.py` | `delta-py cron list/add/remove/enable/disable/run/daemon [--tick-ms|--once]` |
+| host `app.py` | `GET /api/cron` CRUD + `:id/run`（202/409/400） |
+| `notify/`（types/config/notifier.py） | 触发点全在入口层（done finally + confirm 回调），引擎零改动；后端零依赖：darwin osascript / win32 PowerShell BalloonTip / linux notify-send / 其它 no-op；fire-and-forget（detached、10s 强杀、错误静默永不 throw）；配置 `~/.delta-py/notify.json`（enabled/on_done/on_confirm/min_duration_ms=30000）；正文换行折叠+截断 200 |
+| CLI `commands/notify.py` | `delta-py notify status/enable/disable/test` |
+| `session/migrations.py` | v10 usage 表 `model`/`created_at` 列 + 索引（**若 T10 已提前落地则跳过，迁移号让位**）；迁移三路径（空库/历史库回填/重复打开） |
+| `usage/report.py` | `UsageStore` 纯 SQL GROUP BY（按项目/会话/模型/range，软删会话费用计入聚合、明细排除）；`BudgetManager.take_alert()` 分级状态机（50/80/100，每级一次，跨级跳变只发最高级），引擎 record 后立即判定 |
+| CLI `commands/usage.py` + host | `delta-py usage [--range|--project|--json]`（非法 range 归一化 all 并回显）；`GET /api/usage/summary|sessions`（snake_case） |
+| `tests/unit/cron/`、`unit/notify/`、`unit/usage/` | parse 15 例/store 锁 9 例/runner 12 例/server 6 例口径；三平台命令构造与转义（darwin 引号、win32 单引号翻倍，全伪造 runner）；迁移三路径/today 本地时区 0 点边界/聚合手算一致 |
+
+#### 决策口径（如需变更回写本文档）
+
+- **事件模型红线**：预算分级告警经既有 `budget_warning` 事件 payload 增 `level` 字段承载（TS 版替换为 budget_alert 属新增事件类型，Python 版不跟），差异记录在案。
+- usage.model 列迁移归属：T10 已含 v9 则本批消费不迁移；两批不同时实施时以实际先到者落迁移，编号以代码现状延续。
+- cron.json/notify.json 全部 `.delta-py` 路径（隔离红线）；F-22b 的 permission/validFrom/validUntil 窗口字段随批带上（yolo 双 flag 口径对齐 T03）。
+
+#### T13 验收标准
+
+1. cron：表达式解析 15 例、锁 CAS（含残留回收）、daemon --once 全绿；serve 托管冒烟。
+2. 通知：三平台命令构造/转义/静默失败全绿；done/confirm 触发点接线冒烟。
+3. 用量：迁移三路径、聚合与手算一致、分级告警每级一次全绿；CLI/host 报告端点冒烟。
+4. 回归全绿 + 隔离红线 grep。
+
+**设计文档章节引用**：TS PRD.md L131 表、docs/prd-f22b-cron-workbuddy-ui.md、docs/design-f31-cost-report.md、docs/prd-f33-desktop-notify.md、本文档 §1.5 事件模型红线。
+
+---
+
+### T14（M4-Py 后续，细化）模型与输入：模型路由 + 项目 onboarding + 多模态（P1-13 + P1-18 + P1-21）
+
+> 本节为 P1-13（F-32 模型路由）、P1-18（F-34 项目 onboarding）、P1-21（F-25 多模态输入）的批次细化（2026-12-08，Qoder 追加）。路由回退是默认行为而非错误；onboarding 确认草案绝不覆盖是红线；图片不做有损重编码。对齐 TS 版 prd-f32-model-routing.md、prd-f34-project-onboarding.md、PRD.md L146。
+
+#### 交付内容
+
+| 文件 | 职责要点 |
+|---|---|
+| `llm/router.py` | `ModelRouter.resolve(kind)`：规则存 `~/.delta-py/models.json` 的 `routing:{enabled, rules{kind:{provider?, model}}}`（与 providers 同文件 0600）；load 时 **all-or-nothing 校验**（任一非法整块忽略）；`route_aux(kind)` + `resolve_provider_by_id` 任何异常（未注入/未启用/构建失败）**回退主模型不抛错** |
+| `session/service.py`（接线） | 接入点：压缩摘要（usage 归因）、task 子代理小模型（T11 的 task 工具经 router 取 kind='subagent'） |
+| CLI `commands/models.py`（扩展） | `models routing / routing-set <kind> / routing-remove / routing-on / routing-off` |
+| `onboarding/scan.py` | 新项目只读扫描：限深 3 限条 300，跳 node_modules/.git；README/清单头截 2k、输入截 16k |
+| `onboarding/index.py` | 状态机 + 一次 LLM 调用；输出分段标记 `===SUMMARY===/===AGENT_MD===/===MEMORY_MD===` 解析（无标记兜底围栏 JSON）；产物 `.delta-py/agent.md.draft`/`MEMORY.md.draft` + `.delta-py/onboarding.json`（status pending→draft→confirmed/skipped，auto:false 可关）；触发：会话创建返回 `created` 后（serve fire-and-forget、headless 同步、失败静默留 pending） |
+| CLI `commands/onboarding.py` | `delta-py onboarding status/run(--force)/confirm/skip`；**confirm 目标存在绝不覆盖**（草案保留提示手工合并） |
+| `media/images.py` | png/jpeg/gif/webp **魔数嗅探**防伪造后缀；压缩策略=限制不做重编码：单张≤4MB、单条≤5 张（超限拒绝并提示）；token 计价「封顶面积/750」（长边 1568px 封顶；无尺寸按原始字节退化估算并封顶 1600） |
+| `shared/types.py` + providers | Message 增 `images` 字段（随 user 消息整体 JSON 落 messages.content_json，**无 schema 迁移**）；Provider 透传：Anthropic content block（image+base64）/ OpenAI 兼容 content parts（image_url data URL，覆盖 openai/deepseek/qwen）；预算/压缩自动计入图片 token |
+| 三端入口 | CLI chat `/image <路径...>` 暂存随下一条消息发送；headless `delta-py run --image <path>`（可重复）；host POST messages 附件字段（前端预检属后续 web 包，服务端二次校验本批做） |
+| `tests/unit/llm/test_router.py`（追加）、`tests/unit/onboarding/`、`tests/unit/media/` | 路由 9 例口径（解析/开关/容错/CRUD 共存）；扫描噪声过滤/解析容错/拒绝覆盖；图片 18 例口径（嗅探/尺寸解析/计价/校验/双 Provider 映射/token 估算） |
+
+#### 决策口径（如需变更回写本文档）
+
+- routing 与 providers 同文件（0600），格式向 TS models.json 对齐但路径 `.delta-py`（隔离红线）。
+- 图片不做有损重编码（避免 Pillow 等原生依赖）；attachments 落 content_json 不迁移 schema。
+- onboarding 的 agent.md/MEMORY.md 确认后走既有注入链（L 层机制复用），记忆 L2 不动。
+- 路由 kind 体系可扩展（distill/summarize/subagent 起步），回退是默认行为是关键原则。
+
+#### T14 验收标准
+
+1. 路由：解析/开关/容错/CRUD 与回退主模型全绿；压缩摘要 usage 归因断言。
+2. onboarding：状态机 + 分段解析容错 + confirm 不覆盖红线断言全绿。
+3. 多模态：18 例口径全绿；Anthropic/OpenAI 兼容双透传映射断言；CLI `/image` 端到端冒烟。
+4. 回归全绿 + 隔离红线 grep。
+
+**设计文档章节引用**：TS PRD.md L146、docs/prd-f32-model-routing.md、docs/prd-f34-project-onboarding.md。
+
+---
+
+### T15（M4-Py 后续，细化）工程化收尾：CLI TUI 细节 + Evals 评测 + 日志系统（P1-19 + P1-22 + P1-24）
+
+> 本节为 P1-19（F-36 CLI TUI 细节）、P1-22（F-28 Evals）、P1-24（F-41 日志）的批次细化（2026-12-08，Qoder 追加）。TUI 渲染依赖 T09 FileChangeStore 快照；Evals 复用 T08 headless 内核；日志埋点收敛在 session 入口层。对齐 TS 版 prd-f36-cli-tui.md、PRD.md L149/L131（F-41）、prd-f41-logging.md + design-f41-logging.md。
+
+#### 交付内容
+
+| 文件 | 职责要点 |
+|---|---|
+| `diff/lines.py` | `diff_lines`（LCS）+ `compact_diff`（上下文折叠 40 行 ±2）；渲染在 CLI `ui/diff_view.py`（Rich 彩色）+ theme（16 色命名色 + NO_COLOR 全降级）；diff 数据在 tool_result 时取 FileChangeStore 最新快照（按 path+tool 匹配、排除已回滚；不匹配/超大 >2000 行静默降级） |
+| CLI `commands/chat.py` + `ui/`（TUI 细节） | 状态行：spinner、显式 max_turns 时进度条、tokens/费用常显；thinking_delta 暗色流式块不入库；流式光标随 pending 进出；todo_write 后 N/M 完成 |
+| `evals/checks.py` | 确定性判分 7 种 checks（completed/result_contains/result_not_contains/tool_used/tool_used_any/tool_not_used/no_tools + max_turns/max_cost_usd 上限），**无 LLM 评审**保证回归可复现 |
+| `evals/runner.py` + `suites.py` + `report.py` | 复用 headless 内核逐用例隔离运行（独立会话/预算/权限状态）；内置基准 `builtin-core` 5 用例（算术/文件读取/目录检索/纯文本禁工具/组合任务）+ 自定义 JSON 套件（`--suite`，`.delta-py/evals/suite.json` 自动发现）；多 Provider 横评（`--provider a,b,c` 对比表+综合最优标注、`--only/--tag`、`--output` Markdown） |
+| CLI `commands/evals.py` | `delta-py evals list/run/baseline`；baseline `--save` 存 `.delta-py/evals/baseline.json`（逐用例通过状态）+ `--check` 逐用例对比（通过→失败即回归，**退出码 1 供 CI 拦截**；改进/新增/移除分别标注） |
+| `logging/logger.py` | `RunLog`：内存环形缓冲（1000）+ 订阅扇出 + 按日文件落盘（`~/.delta-py/logs/serve-YYYYMMDD.log`，同步 append + 锁，try/except 静默，启动清理 >14 天）；`RunLogSink` 最小接口，埋点收敛在 session/service send 入口层（run_start/tool_result/error/run_done）；单行格式 `<ISO> [LEVEL] [source] [sid] msg`，结构化 LogEntry 进内存/SSE |
+| CLI `headless.py`（留档） | headless 留档在 CLI 入口：`~/.delta-py/logs/runs/<HHmmss>-<sid8>.log`（cron 子进程即 delta-py run 自动获得） |
+| host `app.py` | `GET /api/logs?limit=N` + `/api/logs/stream` SSE（未注入 run_log 404）；CLI `delta-py logs [--follow]` |
+| `tests/unit/diff/`、`tests/unit/evals/`、`tests/unit/logging/` | diff 8 例口径（LCS/折叠）；判分/运行器/套件校验/报告/基线往返与回归检测（对齐 TS 19 例口径）；ring/tail/订阅/落盘/清理/写失败静默、SSE 首帧 tail |
+
+#### 决策口径（如需变更回写本文档）
+
+- **TUI 形态差异（记录在案）**：设计文档 P1-19 推荐 Textual；本批次默认以**现有 Typer+Rich REPL 承载渲染细节**（diff 彩色/状态行/流式光标/进度条），不引入 Textual 依赖——若评审要求完整 Textual 交互形态（全屏 TUI），另行拍板立项。
+- Evals 落 `.delta-py/evals/`（隔离红线）；注意 Typer 子命令与根命令同名选项遮蔽问题（TS 版 enablePositionalOptions 坑，Python 侧实施时验证 `--model/--provider/--db` 传递）。
+- 日志单行文本落盘、结构化 LogEntry 进内存/SSE 的分层照搬 TS；append 失败静默（日志永不影响主流程）。
+
+#### T15 验收标准
+
+1. diff：LCS/折叠 8 例口径全绿；REPL 写文件后彩色 diff 人工冒烟。
+2. Evals：builtin-core 全绿；`baseline --save/--check` 回归拦截（退出码 1）断言；多 Provider 横评报告生成。
+3. 日志：ring/tail/订阅/落盘/清理全绿；SSE 首帧 tail；headless 留档文件生成断言。
+4. 回归全绿 + 隔离红线 grep。
+
+**设计文档章节引用**：TS PRD.md L149/L131、docs/prd-f36-cli-tui.md、docs/prd-f41-logging.md、docs/design-f41-logging.md。
+
+---
+
 ## 3. 任务依赖图
 
 ```mermaid
@@ -785,14 +1032,31 @@ graph TD
     T05 --> T06[T06 M2: 多Provider+MCP+并行完备]
     T06 --> T07[T07 M3: Plan/Multi-Agent+存储完备]
     T07 --> T08[T08 M4批次: Web+headless+记忆/Skills/检索+P1]
+    T08 --> T09[T09 变更与隔离<br/>P1-09+P1-20]
+    T08 --> T10[T10 后台执行链<br/>P1-15+P1-14+P1-16]
+    T08 --> T11[T11 子代理与专家<br/>P1-10+P1-17]
+    T08 --> T12[T12 执行防线<br/>P1-11+P1-07]
+    T08 --> T13[T13 后台运维<br/>P1-08+P1-23+P1-12]
+    T08 --> T14[T14 模型与输入<br/>P1-13+P1-18+P1-21]
+    T09 --> T15[T15 工程化收尾<br/>P1-19+P1-22+P1-24]
+    T13 --> T15
 
     subgraph 并行组
         T02
         T03
     end
+
+    subgraph M4后续并行组
+        T09
+        T10
+        T11
+        T12
+        T13
+        T14
+    end
 ```
 
-**建议并行组**：T02 ‖ T03（同依赖 T01，互不依赖）；其余为线性链。
+**建议并行组**：T02 ‖ T03（同依赖 T01，互不依赖）；其余为线性链。M4 后续批次 T09–T14 均只依赖 T08，彼此模块不相交可并行（T15 收尾依赖 T09 的 FileChangeStore 与 T13 的 usage 报告口径）；跨批软依赖见各批次「决策口径」。
 
 ---
 
@@ -808,8 +1072,15 @@ graph TD
 | T06 | M2-Py | T05 | L（粗粒度） | 4 家 Provider 全量 + MCP SDK 接入 + 并行工具完备 |
 | T07 | M3-Py | T06 | L（粗粒度） | Plan-Execute + Multi-Agent + PlanTaskStore + SessionHub 收口 |
 | T08 | M4-Py | T07 | L（粗粒度批次） | Web host + headless 完整协议 + 记忆/Skills/检索/回放 + 其余 P1 按需 |
+| T09 | M4-Py 后续 | T08 | L | 文件变更管理（快照/回滚/git 三档）+ git 分支/Worktree 会话隔离 |
+| T10 | M4-Py 后续 | T08 | L | 会话内后台命令 + tasks 表可靠恢复完备化 + Router/Worker 委派（worker_tasks 表） |
+| T11 | M4-Py 后续 | T08 | M | task 子代理工具（三隔离）+ 专家库（包协议/三层发现/团队委派） |
+| T12 | M4-Py 后续 | T08 | L | Hook 系统（exit 2 阻断）+ 容器级沙箱（Seatbelt 主/Docker 可选） |
+| T13 | M4-Py 后续 | T08 | L | cron 定时任务 + 桌面通知 + 用量费用报告与预算分级告警 |
+| T14 | M4-Py 后续 | T08（subagent 接入点软依赖 T11） | M | 模型路由（aux kind 回退主模型）+ 项目 onboarding + 多模态图片输入 |
+| T15 | M4-Py 后续 | T09、T13 | M | CLI TUI 渲染细节（diff/状态行）+ Evals 评测与基线回归 + 全链路日志 |
 
-> T06–T08 为粗粒度阶段任务，**开工前需在本文档追加细化的批次章节**（文件清单、接口签名、逐项验收标准），再交 Qoder 执行。
+> T06–T08 为粗粒度阶段任务；T09–T15 已含批次级细化章节（交付表/决策口径/验收标准），单功能开工时按 §5.5 原则对齐 TS 版 prd-f*/design-f* 出 mini-design，差异回写「决策口径」。
 
 ---
 

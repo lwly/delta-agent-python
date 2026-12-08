@@ -250,6 +250,105 @@ async def test_git_endpoints_running_guard_409(app_ctx, host_env: Path) -> None:
         svc.hub.unregister(sid)
 
 
+# ── T10 P1-15：会话后台命令端点（跨会话 404 / 未装配 501 / 单杀与全杀）──────────
+
+
+async def test_background_tasks_endpoints(app_ctx, host_env: Path) -> None:
+    _, client = app_ctx
+    r = await client.post("/api/sessions", json={"projectRoot": str(host_env)})
+    sid = r.json()["sessionId"]
+    svc = client._transport.app.state.service  # type: ignore[attr-defined]
+    assert svc.background is not None
+    task = await svc.background.spawn(session_id=sid, command="sleep 30", cwd=str(host_env))
+    try:
+        # GET 列表
+        r = await client.get(f"/api/sessions/{sid}/background-tasks")
+        assert r.status_code == 200
+        assert any(t["id"] == task.id for t in r.json()["tasks"])
+        # 404：会话不存在
+        r = await client.get("/api/sessions/nope/background-tasks")
+        assert r.status_code == 404
+        # DELETE 单杀
+        r = await client.delete(f"/api/sessions/{sid}/background-tasks?task_id={task.id}")
+        assert r.status_code == 200 and r.json()["ok"] is True
+        assert task.status == "killed"
+        # 跨会话单杀 → 404
+        other = await svc.background.spawn(
+            session_id="bg-other", command="sleep 30", cwd=str(host_env)
+        )
+        r = await client.delete(f"/api/sessions/{sid}/background-tasks?task_id={other.id}")
+        assert r.status_code == 404
+        # 全杀（只杀本会话 running）
+        await svc.background.spawn(session_id=sid, command="sleep 30", cwd=str(host_env))
+        r = await client.delete(f"/api/sessions/{sid}/background-tasks")
+        assert r.status_code == 200 and r.json()["killed"] == 1
+        # 501：后台通道未装配
+        svc.background = None
+        r = await client.get(f"/api/sessions/{sid}/background-tasks")
+        assert r.status_code == 501
+        r = await client.delete(f"/api/sessions/{sid}/background-tasks")
+        assert r.status_code == 501
+    finally:
+        from delta_agent_core.session.background import get_background_manager
+
+        svc.background = get_background_manager()
+        await svc.background.kill_all()
+
+
+# ── T10 P1-16：Router / Worker / Inbox 端点 ───────────────────────────────────
+
+
+async def test_router_worker_inbox_endpoints(app_ctx, host_env: Path) -> None:
+    _, client = app_ctx
+    r = await client.post("/api/sessions", json={"projectRoot": str(host_env)})
+    pid = r.json()["projectId"]
+    # 404：项目不存在
+    r = await client.post("/api/projects/nope/router", json={"goal": "x"})
+    assert r.status_code == 404
+    # 无 Router 会话时入队 → 400
+    r = await client.post(f"/api/projects/{pid}/worker-tasks", json={"goal": "子任务"})
+    assert r.status_code == 400
+    # 创建 Router 会话（后台 pump 用 fake provider 跑完即收口）
+    r = await client.post(f"/api/projects/{pid}/router", json={"goal": "委派目标"})
+    assert r.status_code == 200
+    router_sid = r.json()["sessionId"]
+    # 入队 worker 任务（显式指定 Router 会话避免歧义）
+    r = await client.post(
+        f"/api/projects/{pid}/worker-tasks",
+        json={"goal": "子任务A", "routerSessionId": router_sid, "executor": "fake-model"},
+    )
+    assert r.status_code == 200
+    tid = r.json()["taskId"]
+    assert r.json()["routerSessionId"] == router_sid
+    # 列表
+    r = await client.get(f"/api/projects/{pid}/worker-tasks")
+    assert r.status_code == 200 and any(t["id"] == tid for t in r.json()["tasks"])
+    r = await client.get(f"/api/projects/{pid}/router")
+    assert r.status_code == 200
+    assert any(s["sessionId"] == router_sid for s in r.json()["sessions"])
+    # 信箱投递（pump_digest 先标记后 send）
+    r = await client.post(
+        f"/api/projects/{pid}/inbox",
+        json={"action": "deliver", "routerSessionId": router_sid},
+    )
+    assert r.status_code == 200 and r.json()["ok"] is True
+    r = await client.get(f"/api/projects/{pid}/inbox?undelivered=true")
+    assert r.status_code == 200
+    # 入队指向不存在的 Router 会话 → 404
+    r = await client.post(
+        f"/api/projects/{pid}/worker-tasks",
+        json={"goal": "x", "routerSessionId": "nope"},
+    )
+    assert r.status_code == 404
+    # 等 pump 收口（Router 轮以 fake 最终文本结束），避免悬挂任务
+    for _ in range(100):
+        await asyncio.sleep(0.1)
+        r = await client.get(f"/api/sessions/{router_sid}/messages")
+        msgs = r.json()["messages"]
+        if msgs and msgs[-1]["role"] == "assistant" and "E2E_FAKE_DONE" in msgs[-1]["content"]:
+            break
+
+
 async def test_git_endpoints_404(app_ctx, host_env: Path) -> None:
     _, client = app_ctx
     for method, url in (

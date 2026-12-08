@@ -30,7 +30,7 @@ from ..context.compressor import ContextCompressor
 from ..llm.provider import LLMProvider
 from ..prompts.assembler import PromptAssembler
 from ..prompts.overrides import OverrideSet
-from ..session.tasks import PlanNode, PlanTaskStore
+from ..session.tasks import LEASE_SECONDS, PlanNode, PlanTaskStore
 from ..tools.base import ToolContext
 from ..tools.registry import ToolRegistry
 from .base import AgentEngine, RunInput
@@ -84,7 +84,7 @@ class MultiAgentEngine(AgentEngine):
         overrides: OverrideSet | None = None,
         model: str = "",
         max_nodes: int = DEFAULT_MAX_NODES,
-        lease_seconds: int = 120,
+        lease_seconds: int = LEASE_SECONDS,
     ) -> None:
         self.provider = provider
         self.registry = registry

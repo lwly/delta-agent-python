@@ -18,13 +18,15 @@ from delta_agent_shared.types import ToolResult
 
 from ..base import AgentTool, ToolContext, fail, ok
 from ..sandbox import SANDBOX
-from .common import coerce_int
+from .common import coerce_bool, coerce_int
 
 DEFAULT_CMD_TIMEOUT_MS = 120_000
 MAX_TIMEOUT_MS = 600_000
 #: stdout 截断上限（E-3 口径：10k 字符 ≈ 3.3k tokens）
 MAX_CMD_OUTPUT = 10_000
 MAX_STDERR_CHARS = 4_000
+#: 后台模式单次回喂的输出截断（尾环本身 50k，Observation 只取一小段）
+MAX_BG_PREVIEW = 2_000
 
 
 @dataclass
@@ -127,6 +129,17 @@ class RunCommandTool(AgentTool):
                 "type": "number",
                 "description": "timeout in ms (default 120000, max 600000)",
             },
+            "run_in_background": {
+                "type": "boolean",
+                "description": (
+                    "run in background (F-54): returns a bg_* handle immediately;"
+                    " poll output with task_output"
+                ),
+            },
+            "description": {
+                "type": "string",
+                "description": "short description of the command (background mode)",
+            },
         },
         "required": ["command"],
     }
@@ -140,6 +153,8 @@ class RunCommandTool(AgentTool):
             cwd = SANDBOX.assert_inside(Path(ctx.project_root), Path(str(args.get("cwd", "."))))
         except SandboxError as e:
             return fail(str(e))
+        if coerce_bool(args.get("run_in_background")):
+            return await self._spawn_background(command, str(cwd), args, ctx)
         timeout = min(
             MAX_TIMEOUT_MS,
             coerce_int(args.get("timeout"), ctx.default_timeout_ms or DEFAULT_CMD_TIMEOUT_MS),
@@ -150,3 +165,32 @@ class RunCommandTool(AgentTool):
         text = trim_output(outcome)
         succeeded = outcome.code == 0 and not outcome.timed_out
         return ok(text) if succeeded else fail(text)
+
+    async def _spawn_background(
+        self, command: str, cwd: str, args: dict[str, Any], ctx: ToolContext
+    ) -> ToolResult:
+        """F-54 后台模式：立即返回 ``bg_*`` 句柄，confirm 流不放宽（danger 不变）。"""
+        from ...session.background import get_background_manager
+
+        manager = ctx.background or get_background_manager()
+        task = await manager.spawn(
+            session_id=ctx.session_id,
+            command=command,
+            cwd=cwd,
+            description=str(args.get("description", "")),
+        )
+        timeout_note = ""
+        if args.get("timeout") is not None:
+            timeout_note = (
+                "\n注意：timeout 参数对后台模式无效（后台任务不超时，"
+                "可随时用 kill 收口）。"
+            )
+        preview = task.tail(MAX_BG_PREVIEW)
+        text = (
+            f"后台任务已启动: {task.id}\n"
+            f"命令: {command}\n"
+            f"用 task_output 工具查询输出；会话结束后台任务将被收口。{timeout_note}"
+        )
+        if preview:
+            text += f"\n--- 初始输出 ---\n{preview}"
+        return ok(text, meta={"id": task.id})

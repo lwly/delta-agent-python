@@ -29,7 +29,7 @@ from typing import Any
 from delta_agent_shared import AgentError, AgentEvent, Message, RunContext
 
 from ..llm.provider import ChatRequest, LLMProvider
-from ..session.tasks import PlanNode, PlanTaskStore
+from ..session.tasks import HEARTBEAT_INTERVAL, LEASE_SECONDS, PlanNode, PlanTaskStore
 from ..tools.base import ToolContext
 from .base import RunInput
 from .react import ReactEngine
@@ -194,7 +194,7 @@ class NodeRunner:
         tasks: PlanTaskStore,
         engine: ReactEngine,
         *,
-        lease_seconds: int = 120,
+        lease_seconds: int = LEASE_SECONDS,
         poll_interval: float = 0.02,
     ) -> None:
         self.tasks = tasks
@@ -295,7 +295,13 @@ class NodeRunner:
         totals: PoolTotals,
     ) -> None:
         while True:
-            node = await self.tasks.claim(session_id, worker_id, lease_seconds=self.lease_seconds)
+            node = await self.tasks.claim(
+                session_id,
+                worker_id,
+                lease_seconds=self.lease_seconds,
+                changes=tool_ctx.changes,
+                project_root=tool_ctx.project_root,
+            )
             if node is None:
                 nodes = await self.tasks.list_nodes(session_id)
                 if not any(n.status in ("queued", "running") for n in nodes):
@@ -322,6 +328,11 @@ class NodeRunner:
         err = ""
         text_parts: list[str] = []
         prior = await self.tasks.list_nodes(node.session_id)
+        # checkpoint 水位：执行前记录 file_changes 最大 id，重试领取时回滚该
+        # 水位之后的变更（P1-14 checkpoint 幂等；未接入 changes 存储则跳过）
+        if tool_ctx.changes is not None:
+            watermark = await tool_ctx.changes.last_change_id(node.session_id)
+            await self.tasks.set_checkpoint(node.id, watermark)
         node_input = RunInput(
             text=self.node_prompt(node, overall, prior), tool_ctx=tool_ctx
         )
@@ -372,7 +383,8 @@ class NodeRunner:
     async def _heartbeat_loop(
         self, node_id: str, worker_id: str, stop: asyncio.Event
     ) -> None:
-        interval = max(self.lease_seconds / 3.0, 1.0)
+        # 心跳常量对齐 TS（T10，P1-14）：15s（租约 60s 的 1/4，留足续租窗口）
+        interval = max(min(HEARTBEAT_INTERVAL, self.lease_seconds / 3.0), 1.0)
         # asyncio.Event.wait 不带 timeout：靠 sleep 轮询 + 外层 cancel 收口
         while not stop.is_set():
             await asyncio.sleep(interval)

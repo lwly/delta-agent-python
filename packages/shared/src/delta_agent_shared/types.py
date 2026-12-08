@@ -19,8 +19,8 @@ from pydantic.alias_generators import to_camel
 EngineMode = Literal["react", "plan_execute", "multi_agent"]
 """执行模式。外部 CLI 传参可用 react / plan-execute / multi-agent（入口层转换）。"""
 
-SessionKind = Literal["interactive", "headless", "cron"]
-"""会话种类：交互式 REPL / headless 单发 / 定时任务。"""
+SessionKind = Literal["interactive", "headless", "cron", "router"]
+"""会话种类：交互式 REPL / headless 单发 / 定时任务 / 委派 Router（T10，P1-16）。"""
 
 
 class CamelModel(BaseModel):
@@ -38,12 +38,17 @@ class ToolCall(CamelModel):
 
 
 class ToolResult(CamelModel):
-    """工具执行结果（TS: ToolResult）。``output`` 即回喂模型的 Observation 文本。"""
+    """工具执行结果（TS: ToolResult）。``output`` 即回喂模型的 Observation 文本。
+
+    ``meta`` 为结构化旁路载荷（T10 F-54：run_command 后台模式经此回带
+    ``{"id": "bg_*"}`` 句柄），不进 Observation 正文。
+    """
 
     call_id: str
     ok: bool
     output: str
     error: str | None = None
+    meta: dict[str, Any] | None = None
 
 
 class Message(CamelModel):

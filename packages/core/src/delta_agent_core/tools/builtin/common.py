@@ -42,3 +42,10 @@ def coerce_int(value: Any, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def coerce_bool(value: Any) -> bool:
+    """布尔参数宽容转换：True/"true"/"1"/1 视为真，其余视为假。"""
+    if isinstance(value, str):
+        return value.strip().lower() in ("true", "1", "yes", "on")
+    return bool(value)

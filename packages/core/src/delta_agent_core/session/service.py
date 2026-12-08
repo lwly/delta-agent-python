@@ -19,6 +19,7 @@ Provider（LLM）与权限/预算装配成一个可对话会话的编排层，�
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -53,6 +54,7 @@ from ..skills.layered import SkillState
 from ..tools.base import AskUserResponder, ConfirmResponder, ToolContext
 from ..tools.permissions import PermissionGateway, PermissionPolicy
 from ..tools.registry import ToolRegistry
+from .background import BackgroundTaskManager, get_background_manager
 from .store import SessionRow, SessionStore
 from .tasks import PlanTaskStore
 
@@ -121,6 +123,10 @@ class SessionService:
         self.worktree = WorktreeManager()
         #: 运行中会话注册表 + 事件扇出（host 侧经 service.hub.fanout 消费）
         self.hub = SessionHub()
+        #: 后台命令管理器（T10 P1-15；进程级单例，hub/host 共用）
+        self.background: BackgroundTaskManager = get_background_manager()
+        #: 运行中 send 的 abort 信号表（会话删除级联取消传播用，T10 P1-14）
+        self._aborts: dict[str, asyncio.Event] = {}
         #: 最近一次 send 是否触达预算硬停（供 CLI 决定退出码）
         self.budget_exhausted = False
 
@@ -147,6 +153,8 @@ class SessionService:
                 provider = resolve_provider(provider_id)
             service = cls(store, provider, **kwargs)
             service._memory = MemoryStore(store.conn)
+            # 启动孤儿扫描（T10 P1-14）：历史进程崩溃遗留的过期租约 running 节点回收
+            await PlanTaskStore(store.conn).recover_orphans_all()
             if service._mcp_manager is None:
                 configs: dict[str, McpServerConfig] = {}
                 try:
@@ -164,6 +172,8 @@ class SessionService:
         return service
 
     async def close(self) -> None:
+        # serve dispose 收口：后台命令进程组强杀（T10 P1-15；单例，进程级一次性）
+        await self.background.kill_all()
         if self._mcp_manager is not None:
             await self._mcp_manager.disconnect_all()
         await self.store.close()
@@ -338,8 +348,10 @@ class SessionService:
             changes=self.changes,
             memory=self._memory,
             skills=SkillState(work_root),
+            background=self.background,
             **tool_ctx_kwargs,
         )
+        self._aborts[session_id] = tool_ctx.abort
         ctx = RunContext(
             session_id=session_id,
             project_id=row.project_id,
@@ -406,6 +418,23 @@ class SessionService:
         finally:
             # 消费方提前退出/异常也要收口注册表与订阅者流（GeneratorExit 亦覆盖）
             self.hub.finish(session_id)
+            self._aborts.pop(session_id, None)
+
+    async def delete_session(self, session_id: str) -> int:
+        """会话删除：级联取消未完结任务节点 + abort 传播 + 软删除（T10，P1-14）。
+
+        running/queued 节点全部 canceled（防孤儿残留）；运行中的 send 经
+        abort 信号尽快收尾（AbortSignal 传播）。返回取消的节点数。
+        """
+        row = await self.store.get_session(session_id)
+        if row is None:
+            raise DeltaError(f"会话不存在: {session_id}", code=_ENGINE_NOT_FOUND)
+        abort = self._aborts.get(session_id)
+        if abort is not None:
+            abort.set()
+        canceled = await PlanTaskStore(self.store.conn).cancel_active(session_id)
+        await self.store.soft_delete("session", session_id)
+        return canceled
 
     async def _hub_for(self, row: SessionRow) -> EngineHub:
         """按会话惰性构建三模式引擎（会话级预算 N13；plan/multi 共享 PlanTaskStore）。"""

@@ -1,10 +1,10 @@
-"""内置工具注册出口（MVP 11 + T08 批次新增 4 个，19 工具口径尚余 4 个）。
+"""内置工具注册出口（MVP 11 + T08 批次 4 个 + T10 task_output，19 工具口径尚余 3 个）。
 
 ``ToolRegistry.register_builtins()`` 经本模块统一登记：M1 范围 read_file /
 write_file / edit_file / list_dir / glob_search / grep_search / run_command /
 run_tests / web_fetch / todo_write / ask_user；T08 补 load_skill /
-unload_skill / save_memory / recall_memory（余 task/task_output/dispatch_task/
-task_status 属 P1-10/15/16 后续批次）。
+unload_skill / save_memory / recall_memory；T10 补 task_output（P1-15，
+第 16 个内置工具）。余 task / dispatch_task / task_status 属 P1-10/16 后续批次。
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from .recall_memory import RecallMemoryTool
 from .run_command import RunCommandTool
 from .run_tests import RunTestsTool
 from .save_memory import SaveMemoryTool
+from .task_output import TaskOutputTool
 from .todo_write import TodoWriteTool
 from .unload_skill import UnloadSkillTool
 from .web_fetch import WebFetchTool
@@ -32,7 +33,7 @@ if TYPE_CHECKING:
 
 
 def register_builtins(registry: ToolRegistry) -> None:
-    """把内置工具登记进注册表（MVP 11 + T08 批次新增 4 个）。"""
+    """把内置工具登记进注册表（MVP 11 + T08 批次 4 个 + T10 task_output）。"""
     for tool in (
         ReadFileTool(),
         WriteFileTool(),
@@ -49,6 +50,7 @@ def register_builtins(registry: ToolRegistry) -> None:
         UnloadSkillTool(),
         SaveMemoryTool(),
         RecallMemoryTool(),
+        TaskOutputTool(),
     ):
         registry.register(tool)
 
@@ -65,6 +67,7 @@ __all__ = [
     "RunCommandTool",
     "RunTestsTool",
     "SaveMemoryTool",
+    "TaskOutputTool",
     "TodoWriteTool",
     "UnloadSkillTool",
     "WebFetchTool",

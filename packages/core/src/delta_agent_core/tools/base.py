@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import ConfigDict, Field
 
@@ -39,6 +39,28 @@ ConfirmResponder = Callable[[ConfirmRequest], Awaitable[ConfirmResult]]
 
 AskUserResponder = Callable[[str, list[str] | None], Awaitable[str]]
 """ask_user 通道：提问 → 阻塞等待用户回答。"""
+
+
+@runtime_checkable
+class BackgroundTaskChannel(Protocol):
+    """后台命令通道的结构化视图（BackgroundTaskManager 满足该协议）。
+
+    用 Protocol 而非直接 import session.background：tools.base 被引擎层
+    （engine.react）模块级引用，直接 import 会构成 session→tools→engine→tools
+    循环。鸭子类型保证 BackgroundTaskManager 结构满足即注入可用。
+    """
+
+    async def spawn(
+        self, *, session_id: str, command: str, cwd: str, description: str = ""
+    ) -> Any: ...
+
+    def get(self, task_id: str) -> Any | None: ...
+
+    def list_for_session(self, session_id: str) -> list[Any]: ...
+
+    async def kill(self, task_id: str) -> bool: ...
+
+    async def kill_all(self) -> int: ...
 
 
 class TodoItem(CamelModel):
@@ -80,6 +102,8 @@ class ToolContext(CamelModel):
     skills: SkillState | None = None
     #: 文件变更存储（T09 P1-09；write_file/edit_file 写前快照消费，None = 未接入直通）
     changes: FileChangeStore | None = None
+    #: 后台命令通道（T10 P1-15 F-54；run_command 后台模式/task_output 消费，None = 回落进程单例）
+    background: BackgroundTaskChannel | None = None
     default_timeout_ms: int | None = None
 
 
@@ -97,9 +121,9 @@ class AgentTool(ABC):
         """执行工具。失败以 ``ToolResult(ok=False)`` 返回，不抛异常中断主循环。"""
 
 
-def ok(output: str) -> ToolResult:
-    """成功结果（call_id 由 registry 回填）。"""
-    return ToolResult(call_id="", ok=True, output=output)
+def ok(output: str, *, meta: dict[str, Any] | None = None) -> ToolResult:
+    """成功结果（call_id 由 registry 回填；meta 为结构化旁路载荷，如 bg_* 句柄）。"""
+    return ToolResult(call_id="", ok=True, output=output, meta=meta)
 
 
 def fail(output: str, error: str | None = None) -> ToolResult:

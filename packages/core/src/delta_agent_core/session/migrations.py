@@ -180,6 +180,92 @@ async def _v7_sessions_worktree_sql(conn: aiosqlite.Connection) -> str:
     return ";\n".join(f"ALTER TABLE sessions ADD COLUMN {c} TEXT" for c in missing) + ";"
 
 
+# v8：委派任务表（T10，P1-16）。worker_tasks 是委派场景的第三张任务表
+# （glossary §4）——与 Plan 节点的 tasks 表禁止合并（污染 recover_orphans
+# 语义），task_inbox 为 Router 会话的送达信箱（severity: silent/batch/interrupt）。
+# 同批补 sessions.kind 列（'router' 会话标记，默认 interactive）与
+# tasks.checkpoint_id 列（P1-14 checkpoint 幂等重试：节点领取前的 file_changes
+# 水位，重试回滚该水位之后的变更）。
+MIGRATION_V8_WORKER_DELEGATION = """
+CREATE TABLE IF NOT EXISTS worker_tasks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id),
+  router_session_id TEXT NOT NULL REFERENCES sessions(id),
+  goal TEXT NOT NULL,
+  acceptance TEXT NOT NULL DEFAULT '',
+  executor TEXT NOT NULL DEFAULT '',
+  permission_mode TEXT NOT NULL DEFAULT 'default',
+  status TEXT NOT NULL DEFAULT 'queued',
+  depends_on_json TEXT NOT NULL DEFAULT '[]',
+  artifacts_json TEXT NOT NULL DEFAULT '[]',
+  result_summary TEXT,
+  failure_kind TEXT,
+  decision_json TEXT,
+  attempt INTEGER NOT NULL DEFAULT 0,
+  worker_session_id TEXT UNIQUE,
+  started_at TEXT,
+  lease_expires_at TEXT,
+  heartbeat_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_worker_tasks_project ON worker_tasks(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_worker_tasks_router ON worker_tasks(router_session_id, status);
+CREATE TABLE IF NOT EXISTS task_inbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL,
+  router_session_id TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'batch',
+  payload TEXT NOT NULL DEFAULT '{}',
+  delivered_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_inbox_router ON task_inbox(router_session_id, id);
+"""
+
+_DELEGATION_COLUMNS: tuple[tuple[str, str, str], ...] = (
+    # (表, 列, 定义)
+    ("sessions", "kind", "TEXT NOT NULL DEFAULT 'interactive'"),
+    ("tasks", "checkpoint_id", "INTEGER"),
+)
+
+
+async def _v8_delegation_columns_sql(conn: aiosqlite.Connection) -> str:
+    stmts: list[str] = [MIGRATION_V8_WORKER_DELEGATION.strip()]
+    for table, column, definition in _DELEGATION_COLUMNS:
+        async with conn.execute(f"PRAGMA table_info({table})") as cur:
+            rows = await cur.fetchall()
+        existing = {str(r[1]) for r in rows}
+        if column not in existing:
+            stmts.append(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+    return ";\n".join(stmts) + ";"
+
+
+# v9：usage 表 model/created_at 列 + 索引（T10 提前落地 P1-12 的迁移；报告
+# 聚合归 T13）。列在 v1 基线已含（新库直接命中 IF NOT EXISTS 分支），历史库
+# 经 sql_fn 缺列才 ALTER；索引供「按模型分摊费用」（F-58 billing per executor）。
+MIGRATION_V9_USAGE_MODEL = """
+CREATE INDEX IF NOT EXISTS idx_usage_model_created ON usage(model, created_at);
+"""
+
+_USAGE_MODEL_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("model", "TEXT NOT NULL DEFAULT ''"),
+    ("created_at", "TEXT NOT NULL"),
+)
+
+
+async def _v9_usage_model_sql(conn: aiosqlite.Connection) -> str:
+    stmts: list[str] = []
+    async with conn.execute("PRAGMA table_info(usage)") as cur:
+        rows = await cur.fetchall()
+    existing = {str(r[1]) for r in rows}
+    for column, definition in _USAGE_MODEL_COLUMNS:
+        if column not in existing:
+            stmts.append(f"ALTER TABLE usage ADD COLUMN {column} {definition}")
+    stmts.append(MIGRATION_V9_USAGE_MODEL.strip())
+    return ";\n".join(stmts) + ";"
+
+
 def _fts5_supported() -> bool:
     try:
         import sqlite3
@@ -222,6 +308,8 @@ MIGRATIONS: list[Migration] = [
     ),
     Migration(version=6, name="file-changes-table", sql=MIGRATION_V6_FILE_CHANGES),
     Migration(version=7, name="sessions-worktree-columns", sql_fn=_v7_sessions_worktree_sql),
+    Migration(version=8, name="worker-delegation-tables", sql_fn=_v8_delegation_columns_sql),
+    Migration(version=9, name="usage-model-columns", sql_fn=_v9_usage_model_sql),
 ]
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

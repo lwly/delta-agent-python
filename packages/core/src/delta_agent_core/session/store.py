@@ -27,7 +27,7 @@ from .migrations import MigrationRunner
 TrashKind = Literal["project", "session"]
 
 SESSION_COLUMNS = (
-    "id, project_id, title, mode, model, status, created_at, updated_at, deleted_at, "
+    "id, project_id, title, mode, model, kind, status, created_at, updated_at, deleted_at, "
     "worktree_path, worktree_branch"
 )
 
@@ -46,7 +46,8 @@ class SessionRow(BaseModel):
     """sessions 表行。
 
     ``worktree_path``/``worktree_branch`` 为会话隔离挂载（T09 P1-20；None =
-    未挂载，工作根为主工作区）。
+    未挂载，工作根为主工作区）。``kind`` 为会话种类（T10：'router' = 委派
+    Router 会话；v8 前的历史行缺列回退 'interactive'）。
     """
 
     id: str
@@ -54,6 +55,7 @@ class SessionRow(BaseModel):
     title: str
     mode: str
     model: str
+    kind: str = "interactive"
     status: str
     created_at: str
     updated_at: str
@@ -67,18 +69,20 @@ def _now() -> str:
 
 
 def _row_to_session(row: aiosqlite.Row) -> SessionRow:
+    keys = row.keys()
     return SessionRow(
         id=row["id"],
         project_id=row["project_id"],
         title=row["title"],
         mode=row["mode"],
         model=row["model"],
+        kind=row["kind"] if "kind" in keys else "interactive",
         status=row["status"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         deleted_at=row["deleted_at"],
-        worktree_path=row["worktree_path"] if "worktree_path" in row.keys() else None,
-        worktree_branch=row["worktree_branch"] if "worktree_branch" in row.keys() else None,
+        worktree_path=row["worktree_path"] if "worktree_path" in keys else None,
+        worktree_branch=row["worktree_branch"] if "worktree_branch" in keys else None,
     )
 
 
@@ -172,13 +176,14 @@ class SessionStore:
         title: str = "New session",
         mode: str = "react",
         model: str = "",
+        kind: str = "interactive",
     ) -> SessionRow:
         session_id = str(uuid.uuid4())
         now = _now()
         await self.conn.execute(
-            "INSERT INTO sessions (id, project_id, title, mode, model, status, created_at, updated_at)"  # noqa: E501
-            " VALUES (?, ?, ?, ?, ?, 'active', ?, ?)",
-            (session_id, project_id, title, mode, model, now, now),
+            "INSERT INTO sessions (id, project_id, title, mode, model, kind, status, created_at, updated_at)"  # noqa: E501
+            " VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+            (session_id, project_id, title, mode, model, kind, now, now),
         )
         await self.conn.commit()
         row = await fetch_one(

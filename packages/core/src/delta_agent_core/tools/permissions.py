@@ -42,6 +42,11 @@ TOOL_CAPABILITY: dict[str, Capability] = {
     "unload_skill": "read",
     "save_memory": "read",
     "recall_memory": "read",
+    # T10 批次：task_output 只读查询后台输出；dispatch_task/task_status 是
+    # Router 会话（固定 plan 档）的仅有的两个工具，必须按 read 档才可用
+    "task_output": "read",
+    "dispatch_task": "read",
+    "task_status": "read",
 }
 
 

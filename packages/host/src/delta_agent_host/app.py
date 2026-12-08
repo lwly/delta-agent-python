@@ -67,6 +67,49 @@ class WorktreeBody(BaseModel):
     action: str = "create"  # create | remove
 
 
+class RouterBody(BaseModel):
+    goal: str
+    executor: str | None = None
+
+
+class WorkerTaskBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    goal: str
+    acceptance: str = ""
+    executor: str = ""
+    permission_mode: str = "default"
+    router_session_id: str | None = Field(default=None, alias="routerSessionId")
+    depends_on: list[str] = Field(default_factory=list, alias="dependsOn")
+
+
+class InboxBody(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    action: str = "deliver"  # deliver
+    router_session_id: str | None = Field(default=None, alias="routerSessionId")
+
+
+def _worker_task_json(t) -> dict[str, Any]:  # type: ignore[no-untyped-def]
+    return {
+        "id": t.id,
+        "routerSessionId": t.router_session_id,
+        "goal": t.goal,
+        "acceptance": t.acceptance,
+        "executor": t.executor,
+        "permissionMode": t.permission_mode,
+        "status": t.status,
+        "dependsOn": t.depends_on,
+        "artifacts": t.artifacts,
+        "resultSummary": t.result_summary,
+        "failureKind": t.failure_kind,
+        "attempt": t.attempt,
+        "workerSessionId": t.worker_session_id,
+        "createdAt": t.created_at,
+        "updatedAt": t.updated_at,
+    }
+
+
 def create_app(
     service: SessionService | None = None,
     *,
@@ -82,6 +125,8 @@ def create_app(
     created: SessionService | None = service
     pending_confirms: dict[str, asyncio.Future[ConfirmResult]] = {}
     runs: dict[str, asyncio.Task[None]] = {}
+    pumps: dict[str, asyncio.Task[None]] = {}
+    dispatchers: dict[str, Any] = {}  # project_id → RouterDispatcher（惰性装配）
 
     async def _web_confirm(request: ConfirmRequest) -> ConfirmResult:
         """Web 确认通道：挂起 future，等待 POST /confirm 恢复（挂起-恢复协议）。"""
@@ -103,6 +148,8 @@ def create_app(
         app.state.service = created
         app.state.api = ReadOnlyApi(created.store)
         yield
+        for pump in pumps.values():
+            pump.cancel()
         if owns_service and created is not None:
             await created.close()
 
@@ -257,6 +304,189 @@ def create_app(
         else:
             raise HTTPException(status_code=400, detail="action 仅支持 create/remove")
         return {"ok": outcome.ok, "reason": outcome.reason}
+
+    # ── T10 P1-15：会话内后台命令 ─────────────────────────────────────────────
+    # 约定：跨会话/不存在 → 404；后台通道未装配 → 501
+
+    def _background_or_501(svc: SessionService):  # type: ignore[no-untyped-def]
+        if svc.background is None:
+            raise HTTPException(status_code=501, detail="后台命令通道未装配")
+        return svc.background
+
+    @app.get("/api/sessions/{session_id}/background-tasks")
+    async def list_background_tasks(session_id: str) -> dict[str, Any]:
+        svc = _get_service()
+        if await svc.store.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        manager = _background_or_501(svc)
+        tasks = manager.list_for_session(session_id)
+        return {
+            "tasks": [
+                {
+                    "id": t.id,
+                    "command": t.command,
+                    "description": t.description,
+                    "status": t.status,
+                    "exitCode": t.exit_code,
+                    "killedByUser": t.killed_by_user,
+                    "startedAt": t.started_at,
+                    "finishedAt": t.finished_at,
+                }
+                for t in tasks
+            ]
+        }
+
+    @app.delete("/api/sessions/{session_id}/background-tasks")
+    async def kill_background_tasks(
+        session_id: str, task_id: str | None = None
+    ) -> dict[str, Any]:
+        svc = _get_service()
+        if await svc.store.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        manager = _background_or_501(svc)
+        if task_id:
+            task = manager.get(task_id)
+            if task is None or task.session_id != session_id:
+                raise HTTPException(status_code=404, detail="后台任务不存在")
+            killed = await manager.kill(task_id)
+            return {"ok": killed}
+        count = 0
+        for t in manager.list_for_session(session_id):
+            if t.status == "running":
+                count += int(await manager.kill(t.id))
+        return {"ok": True, "killed": count}
+
+    # ── T10 P1-16：Router / Worker / Inbox ────────────────────────────────────
+
+    def _dispatcher_for(project_id: str, project_root: str):  # type: ignore[no-untyped-def]
+        from delta_agent_core.router.dispatcher import RouterDispatcher
+
+        svc = _get_service()
+        dispatcher = dispatchers.get(project_id)
+        if dispatcher is None:
+            dispatcher = RouterDispatcher(
+                svc.store,
+                svc.provider,
+                project_root=project_root,
+                default_executor=svc._model,  # noqa: SLF001 — 同仓装配层接线
+            )
+            dispatchers[project_id] = dispatcher
+        return dispatcher
+
+    @app.get("/api/projects/{project_id}/router")
+    async def list_router_sessions(project_id: str) -> dict[str, Any]:
+        api: ReadOnlyApi = app.state.api
+        sessions = await api.router_sessions(project_id)
+        return {
+            "sessions": [
+                {
+                    "sessionId": s.id,
+                    "title": s.title,
+                    "model": s.model,
+                    "status": s.status,
+                    "createdAt": s.created_at,
+                }
+                for s in sessions
+            ]
+        }
+
+    @app.post("/api/projects/{project_id}/router")
+    async def create_router(project_id: str, body: RouterBody) -> dict[str, Any]:
+        svc = _get_service()
+        project = await svc.store.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        dispatcher = _dispatcher_for(project_id, project.root_path)
+        session_id = await dispatcher.create_router_session(
+            project_id, body.goal, executor=body.executor or ""
+        )
+        pumps[session_id] = asyncio.create_task(_drain_pump(dispatcher, session_id))
+        return {"sessionId": session_id, "projectId": project_id}
+
+    @app.get("/api/projects/{project_id}/worker-tasks")
+    async def list_worker_tasks(
+        project_id: str, router_session_id: str | None = None
+    ) -> dict[str, Any]:
+        api: ReadOnlyApi = app.state.api
+        tasks = await api.worker_tasks(project_id, router_session_id=router_session_id)
+        return {"tasks": [_worker_task_json(t) for t in tasks]}
+
+    @app.post("/api/projects/{project_id}/worker-tasks")
+    async def enqueue_worker_task(project_id: str, body: WorkerTaskBody) -> dict[str, Any]:
+        svc = _get_service()
+        project = await svc.store.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        dispatcher = _dispatcher_for(project_id, project.root_path)
+        router_session_id = body.router_session_id
+        if router_session_id is None:
+            router_sessions = await app.state.api.router_sessions(project_id)
+            if not router_sessions:
+                raise HTTPException(
+                    status_code=400, detail="无 Router 会话：请先 POST /router 创建"
+                )
+            router_session_id = router_sessions[0].id
+        elif (
+            await svc.store.get_session(router_session_id)
+        ) is None:
+            raise HTTPException(status_code=404, detail="Router 会话不存在")
+        task_id = await dispatcher.enqueue(
+            project_id=project_id,
+            router_session_id=router_session_id,
+            goal=body.goal,
+            acceptance=body.acceptance,
+            executor=body.executor,
+            permission_mode=body.permission_mode,
+            depends_on=body.depends_on,
+        )
+        return {"taskId": task_id, "routerSessionId": router_session_id}
+
+    @app.get("/api/projects/{project_id}/inbox")
+    async def list_inbox(
+        project_id: str,
+        router_session_id: str | None = None,
+        undelivered: bool = False,
+    ) -> dict[str, Any]:
+        api: ReadOnlyApi = app.state.api
+        items = await api.inbox_items(
+            project_id,
+            router_session_id=router_session_id,
+            undelivered_only=undelivered,
+        )
+        return {
+            "items": [
+                {
+                    "id": i.id,
+                    "routerSessionId": i.router_session_id,
+                    "severity": i.severity,
+                    "payload": i.payload,
+                    "deliveredAt": i.delivered_at,
+                    "createdAt": i.created_at,
+                }
+                for i in items
+            ]
+        }
+
+    @app.post("/api/projects/{project_id}/inbox")
+    async def deliver_inbox(project_id: str, body: InboxBody) -> dict[str, Any]:
+        svc = _get_service()
+        project = await svc.store.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="项目不存在")
+        if body.action != "deliver" or body.router_session_id is None:
+            raise HTTPException(
+                status_code=400, detail="action 仅支持 deliver 且需 routerSessionId"
+            )
+        dispatcher = _dispatcher_for(project_id, project.root_path)
+        digest = await dispatcher.pump_digest(body.router_session_id)
+        return {"ok": True, "digest": digest}
+
+    async def _drain_pump(dispatcher, session_id: str) -> None:  # type: ignore[no-untyped-def]
+        try:
+            async for _ in dispatcher.pump(session_id):
+                pass
+        except Exception as exc:  # noqa: BLE001 — pump 失败仅记日志
+            logger.warning("router pump 失败 session=%s: %s", session_id, exc)
 
     return app
 

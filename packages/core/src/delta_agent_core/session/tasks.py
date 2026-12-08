@@ -13,8 +13,12 @@
   保证（并发 worker 只有一个能改成 running）；领取时写入租约
   ``lease_expires_at = now + lease_seconds``；依赖门控——前序节点全部 completed
   才可领取，前序 failed/canceled 的节点自动级联取消（防 Worker Pool 死等）；
-- 孤儿回收（P1-14 骨架）：``recover_orphans`` 把租约过期的 running 节点回收为
-  queued（worker/租约清空），claim 前自动执行；
+- 孤儿回收（P1-14 完备化，T10）：``recover_orphans`` 把租约过期的 running 节点
+  回收为 queued（worker/租约清空；attempts 由 claim 计数，重领再 +1）；
+  ``recover_orphans_all`` 为启动孤儿扫描（跨会话）；
+- checkpoint 幂等重试：节点执行前由 NodeRunner 记录 file_changes 水位
+  （``checkpoint_id``），重试领取时把水位之后的未回滚变更先回滚/跳过
+  （消费 T09 FileChangeStore），防半途崩溃的写操作重放叠加；
 - 时间戳全部 UTC ISO 字符串（与 store.py 口径一致），租约比较按字典序成立。
 """
 
@@ -23,7 +27,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import aiosqlite
 from pydantic import BaseModel
@@ -32,11 +36,19 @@ from delta_agent_shared import StorageError
 
 from .db import fetch_all, fetch_one
 
+if TYPE_CHECKING:
+    from ..changes.store import FileChangeStore
+
+#: 租约/心跳常量对齐 TS（T10，P1-14）：lease 60s，心跳 15s（lease/3 兜底下限 1s）
+LEASE_SECONDS = 60
+HEARTBEAT_INTERVAL = 15
+
 TaskStatus = Literal["queued", "running", "completed", "failed", "canceled"]
 
 TASK_COLUMNS = (
     "id, session_id, seq, title, detail, depends_on_json, status, result, error, "
-    "worker_id, lease_expires_at, heartbeat_at, attempts, created_at, updated_at"
+    "worker_id, lease_expires_at, heartbeat_at, attempts, checkpoint_id, "
+    "created_at, updated_at"
 )
 
 #: 状态机合法迁移表（缺省目标 = 非法）
@@ -52,7 +64,8 @@ _TERMINAL_STATUSES = ("completed", "failed", "canceled")
 
 
 class PlanNode(BaseModel):
-    """tasks 表行（Plan 拆解节点）。``depends_on`` 存前序节点 id 列表。"""
+    """tasks 表行（Plan 拆解节点）。``depends_on`` 存前序节点 id 列表；
+    ``checkpoint_id`` 为上次执行前的 file_changes 水位（P1-14 checkpoint 幂等重试）。"""
 
     id: str = ""
     session_id: str = ""
@@ -67,6 +80,7 @@ class PlanNode(BaseModel):
     lease_expires_at: str | None = None
     heartbeat_at: str | None = None
     attempts: int = 0
+    checkpoint_id: int | None = None
     created_at: str = ""
     updated_at: str = ""
 
@@ -80,6 +94,7 @@ def _lease_end(lease_seconds: int) -> str:
 
 
 def _row_to_node(row: aiosqlite.Row) -> PlanNode:
+    keys = row.keys()
     return PlanNode(
         id=row["id"],
         session_id=row["session_id"],
@@ -94,6 +109,7 @@ def _row_to_node(row: aiosqlite.Row) -> PlanNode:
         lease_expires_at=row["lease_expires_at"],
         heartbeat_at=row["heartbeat_at"],
         attempts=row["attempts"],
+        checkpoint_id=row["checkpoint_id"] if "checkpoint_id" in keys else None,
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -147,14 +163,22 @@ class PlanTaskStore:
         return [_row_to_node(r) for r in rows]
 
     async def claim(
-        self, session_id: str, worker_id: str, *, lease_seconds: int = 120
+        self,
+        session_id: str,
+        worker_id: str,
+        *,
+        lease_seconds: int = LEASE_SECONDS,
+        changes: FileChangeStore | None = None,
+        project_root: str = "",
     ) -> PlanNode | None:
         """竞争领取一个可执行节点（前序全部 completed；写入租约），无则返回 None。
 
         前序 failed/canceled 的 queued 节点先级联取消（queued→canceled），防
         Worker Pool 在依赖死局上空转；领取前先回收过期租约的孤儿节点。
+        重试领取（attempts>1）且带 changes 存储时，先回滚 checkpoint 水位之后
+        的未回滚变更（P1-14 checkpoint 幂等，防半途崩溃写操作重放叠加）。
         """
-        await self.recover_orphans(session_id)
+        await self.recover_orphans(session_id, changes=changes, project_root=project_root)
         nodes = await self.list_nodes(session_id)
         by_id = {n.id: n for n in nodes}
         for node in nodes:
@@ -177,9 +201,25 @@ class PlanTaskStore:
             if cur.rowcount == 1:
                 claimed = await self.get(node.id)
                 assert claimed is not None
+                if (
+                    claimed.attempts > 1
+                    and claimed.checkpoint_id is not None
+                    and changes is not None
+                ):
+                    await changes.rollback_to(
+                        session_id, project_root, before_id=claimed.checkpoint_id + 1
+                    )
                 return claimed
             # rowcount == 0：并发竞争失败（被其他 worker 抢走），继续扫下一个
         return None
+
+    async def set_checkpoint(self, node_id: str, checkpoint_id: int) -> None:
+        """记录节点执行前的 file_changes 水位（P1-14 checkpoint 幂等重试）。"""
+        await self.conn.execute(
+            "UPDATE tasks SET checkpoint_id = ?, updated_at = ? WHERE id = ?",
+            (checkpoint_id, _now(), node_id),
+        )
+        await self.conn.commit()
 
     async def transition(
         self,
@@ -225,7 +265,7 @@ class PlanTaskStore:
         await self.conn.commit()
 
     async def heartbeat(
-        self, node_id: str, worker_id: str, *, lease_seconds: int = 120
+        self, node_id: str, worker_id: str, *, lease_seconds: int = LEASE_SECONDS
     ) -> bool:
         """续租（校验 worker 归属与 running 状态）；节点不可续租返回 False。"""
         cur = await self.conn.execute(
@@ -236,17 +276,75 @@ class PlanTaskStore:
         await self.conn.commit()
         return cur.rowcount == 1
 
-    async def recover_orphans(self, session_id: str) -> int:
-        """孤儿回收：租约过期的 running 节点回收到 queued，返回回收数量。"""
+    async def recover_orphans(
+        self,
+        session_id: str,
+        *,
+        changes: FileChangeStore | None = None,
+        project_root: str = "",
+    ) -> int:
+        """孤儿回收：租约过期的 running 节点回收到 queued。
+
+        attempts 不在此 +1（claim 领取时已计数，重领会再 +1，重复累加会双计）。
+
+        带 changes 存储时按孤儿节点的 checkpoint 水位回滚半途变更
+        （P1-14 checkpoint 幂等）；无水位的孤儿不回滚（无法界定边界）。
+        """
         now = _now()
-        cur = await self.conn.execute(
-            "UPDATE tasks SET status = 'queued', worker_id = NULL, lease_expires_at = NULL,"
-            " updated_at = ? WHERE session_id = ? AND status = 'running'"
+        orphans = await fetch_all(
+            self.conn,
+            f"SELECT {TASK_COLUMNS} FROM tasks WHERE session_id = ? AND status = 'running'"
             " AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
-            (now, session_id, now),
+            (session_id, now),
+        )
+        orphan_ids: list[str] = []
+        for row in orphans:
+            node = _row_to_node(row)
+            orphan_ids.append(node.id)
+            if (
+                changes is not None
+                and node.checkpoint_id is not None
+                and node.checkpoint_id >= 0
+            ):
+                await changes.rollback_to(
+                    session_id, project_root, before_id=node.checkpoint_id + 1
+                )
+        if not orphan_ids:
+            return 0
+        placeholders = ", ".join("?" for _ in orphan_ids)
+        cur = await self.conn.execute(
+            f"UPDATE tasks SET status = 'queued', worker_id = NULL, lease_expires_at = NULL,"
+            f" updated_at = ? WHERE id IN ({placeholders})",
+            (now, *orphan_ids),
         )
         await self.conn.commit()
         return cur.rowcount if cur.rowcount is not None else 0
+
+    async def recover_orphans_all(self) -> int:
+        """启动孤儿扫描：跨全部会话回收过期租约的 running 节点（SessionService 启动时调）。"""
+        rows = await fetch_all(
+            self.conn,
+            "SELECT DISTINCT session_id FROM tasks WHERE status = 'running'"
+            " AND lease_expires_at IS NOT NULL AND lease_expires_at < ?",
+            (_now(),),
+        )
+        total = 0
+        for row in rows:
+            total += await self.recover_orphans(row["session_id"])
+        return total
+
+    async def cancel_active(self, session_id: str) -> int:
+        """会话删除级联：该会话 queued/running 节点全部 canceled（P1-14）。"""
+        nodes = await self.list_nodes(session_id)
+        canceled = 0
+        for node in nodes:
+            if node.status in ("queued", "running"):
+                try:
+                    await self.transition(node.id, "canceled")
+                    canceled += 1
+                except StorageError:  # pragma: no cover — 并发迁移竞争时忽略
+                    pass
+        return canceled
 
     async def cancel_blocked(self, session_id: str) -> int:
         """级联取消：前序 failed/canceled 的 queued 节点取消，返回取消数量。"""

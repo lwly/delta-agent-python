@@ -60,6 +60,15 @@ class SessionHub:
     def running_sessions(self) -> list[str]:
         return list(self._sessions)
 
+    def peek_running(self, session_id: str) -> bool:
+        """只读探查会话是否在运行（T10，P1-16 看门狗 L1 消费）。
+
+        与 ``running_sessions()`` 同源但语义收窄：不触发孤儿回收、不改动
+        注册表——TS 版 isRunning 会顺手 reap 过期会话，看门狗轮询不能复用
+        它（误回收会把运行中任务误判为死亡）。
+        """
+        return session_id in self._sessions
+
     def publish(self, session_id: str, event: AgentEvent) -> None:
         """向该会话的全部订阅者广播事件（put_nowait，永不阻塞主循环）。"""
         for queue in self._subscribers.get(session_id, []):

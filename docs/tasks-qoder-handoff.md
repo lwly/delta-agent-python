@@ -833,6 +833,11 @@ class SessionHub:
 - F-58 费用口径拆分（billing per executor）依赖 usage.model 列——迁移（v9）随本批落地，聚合报告归 T13。
 - Worker 执行器与 sessions.model 同值；外部 CLI 只能当 Worker（外部 Agent 注册属 P2 不做）。
 - 隔离红线：TS 版 `.delta/` 一切路径改 `.delta-py/`。
+- **实施回写（2026-12-08，T10 落地）**：
+  - 孤儿回收 attempts 口径：attempts 在 claim 领取时 +1，孤儿回收只清 worker/租约**不再累加**（claim+回收双重 +1 会双计；「retries+1」语义由重领时的 claim +1 承载）。
+  - v8 迁移顺带新增 `sessions.kind` 列（默认 'interactive'）：Router 会话持久化标识，供 `GET /projects/{id}/router` 与 preflight 判别；v9 为幂等 ALTER + `idx_usage_model_created` 索引。
+  - Router 轮引擎 `max_turns=3`：轮 1 委派（dispatch_task）→ 轮 2 收口文本；`max_turns=1` 会在收口轮误报「已达最大轮次上限」。
+  - pump 事件模型：不新增 AgentEvent 类型，Router/Worker 复用 ReactEngine 事件流（tool_call_start/tool_result/text_delta/done）。
 
 #### T10 验收标准
 

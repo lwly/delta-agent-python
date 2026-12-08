@@ -118,6 +118,15 @@ class FileChangeStore:
             rows = await cur.fetchall()
         return [_row_to_record(r) for r in rows]
 
+    async def last_change_id(self, session_id: str) -> int:
+        """当前快照水位（最大 id，无记录为 0）——P1-14 checkpoint 幂等重试用。"""
+        async with self.conn.execute(
+            "SELECT COALESCE(MAX(id), 0) AS m FROM file_changes WHERE session_id = ?",
+            (session_id,),
+        ) as cur:
+            row = await cur.fetchone()
+        return int(row["m"]) if row is not None else 0
+
     async def pending_changes(self, session_id: str) -> list[FileChangeRecord]:
         """未回滚快照（按 id 升序）。"""
         async with self.conn.execute(

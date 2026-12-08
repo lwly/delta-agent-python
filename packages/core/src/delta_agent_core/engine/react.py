@@ -144,6 +144,16 @@ class ReactEngine(AgentEngine):
             total_input += delta.input_tokens
             total_output += delta.output_tokens
 
+            # T13 分级告警（50/80/100，每级一次，跨级跳变只发最高级）：
+            # 经既有 budget_warning 事件 payload 增 level 承载，不新增事件类型；
+            # 已发分级告警则轮前守卫不再重复预警
+            alert = self.budget.take_alert()
+            if alert is not None:
+                warned = True
+                yield AgentEvent(
+                    type="budget_warning", turn=turn, used_pct=alert.used_pct, level=alert.level
+                )
+
             if aborted:
                 for event in self._finish(turn, total_input, total_output, "运行已被用户取消"):
                     yield event

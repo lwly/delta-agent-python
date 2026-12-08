@@ -13,6 +13,7 @@ import asyncio
 from rich.console import Console
 
 from delta_agent_core.engine.base import RunInput
+from delta_agent_core.notify import notify_run_done
 from delta_agent_core.session import SessionHandle, SessionService
 from delta_agent_shared import DeltaError
 
@@ -131,11 +132,16 @@ async def run_repl(
             continue
 
         renderer.console.print()
+        import time as _time
+
+        _turn_started = _time.monotonic()
         try:
             try:
                 async for ev in service.send(handle.session_id, RunInput(text=text)):
                     renderer.handle(ev)
             finally:
+                # F-33 桌面通知：done finally 触发点（入口层，时长门控在 notifier）
+                notify_run_done(handle.session_id, int((_time.monotonic() - _turn_started) * 1000))
                 # F-27 Stop：每轮任务结束（含异常/中断）触发
                 if service.hooks is not None and service.hooks.has("Stop"):
                     await service.hooks.emit(

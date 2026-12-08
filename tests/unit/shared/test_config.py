@@ -63,6 +63,7 @@ def test_files_registry_complete() -> None:
         "models": "models.json",
         "mcp": "mcp.json",
         "cron": "cron.json",
+        "notify": "notify.json",
         "db": "agent.db",
         "secret_key": "secret.key",
         "plugin_trust": "plugin-trust.json",

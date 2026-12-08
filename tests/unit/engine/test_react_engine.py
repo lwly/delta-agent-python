@@ -114,8 +114,10 @@ async def test_budget_exhausted_graceful_stop(
     events = await collect(engine.run(run_input("烧预算"), make_ctx()))
 
     types = [e.type for e in events]
-    # 第一轮工具执行后预算耗尽，第二轮轮前守卫拦截：不再有第二次 LLM 调用
+    # T13：record 后立即判定分级告警（level=100），事件先于本轮工具事件；
+    # 第二轮轮前守卫拦截时再发一次（无 level），不再有第二次 LLM 调用
     assert types == [
+        "budget_warning",
         "tool_call_start",
         "tool_result",
         "budget_warning",
@@ -123,6 +125,7 @@ async def test_budget_exhausted_graceful_stop(
         "usage_summary",
         "done",
     ]
+    assert events[0].level == "100"
     assert types.count("tool_call_start") == 1
     assert "预算耗尽" in events[-3].text
     assert events[-1].usage.input_tokens == 90
@@ -139,6 +142,8 @@ async def test_budget_warning_emitted_once(
     warnings = [e for e in events if e.type == "budget_warning"]
     assert len(warnings) == 1
     assert 0.8 <= warnings[0].used_pct < 1.0
+    # T13：预警经分级告警承载（record 后立即判定，轮前守卫不再重复）
+    assert warnings[0].level == "80"
     assert events[-1].type == "done"
 
 

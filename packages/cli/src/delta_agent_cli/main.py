@@ -12,19 +12,22 @@ from .commands import (
     hooks,
     mcp,
     models,
+    notify,
     replay,
     resume,
     run,
     sandbox,
     serve,
+    usage,
 )
+from .commands.cron import cron_app
 
 app = typer.Typer(
     name="delta-py",
     help=(
         "delta-agent Python 版 —— AI Coding Agent CLI"
         "（M4：chat / run / replay / models / mcp / serve / changes / rollback /"
-        " dispatch / expert / hooks / sandbox）。"
+        " dispatch / expert / hooks / sandbox / cron / notify / usage）。"
     ),
     no_args_is_help=True,
 )
@@ -42,6 +45,9 @@ app.add_typer(mcp.app)
 app.add_typer(expert.app)
 app.add_typer(hooks.hooks_app, name="hooks")
 app.add_typer(sandbox.sandbox_app, name="sandbox")
+app.add_typer(cron_app, name="cron")
+app.add_typer(notify.notify_app, name="notify")
+app.command(name="usage")(usage.usage)
 
 
 @app.callback()

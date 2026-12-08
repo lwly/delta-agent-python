@@ -8,7 +8,8 @@ from typing import Annotated
 
 import typer
 
-from delta_agent_shared import EXIT_GENERIC_ERROR, EXIT_OK, DeltaError
+from delta_agent_core.tools.base import ConfirmResponder, ConfirmResult
+from delta_agent_shared import EXIT_GENERIC_ERROR, EXIT_OK, ConfirmRequest, DeltaError
 
 from ..confirm_card import render_and_wait
 from ..headless import run_headless
@@ -21,9 +22,20 @@ def _err_message(exc: Exception) -> str:
     return exc.message if isinstance(exc, DeltaError) else str(exc)
 
 
+def _confirm_with_notify() -> ConfirmResponder:
+    """confirm 回调（入口层触发点②）：先发桌面通知再渲染确认卡（fire-and-forget）。"""
+    from delta_agent_core.notify import notify_confirm_request
+
+    async def _confirm(request: ConfirmRequest) -> ConfirmResult:
+        notify_confirm_request(request.tool, reason=request.reason)
+        return await render_and_wait(request)
+
+    return _confirm
+
+
 async def _run(task: str | None, json_output: bool, opts: RunOptions) -> int:
     try:
-        confirm = None if json_output else render_and_wait
+        confirm = None if json_output else _confirm_with_notify()
         service = await create_service(opts, confirm=confirm)
     except Exception as exc:  # noqa: BLE001 — 配置/Provider 解析错误 → 退出码 1
         typer.echo(_err_message(exc), err=True)

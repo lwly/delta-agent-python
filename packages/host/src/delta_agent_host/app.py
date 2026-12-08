@@ -20,15 +20,22 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sse_starlette.sse import EventSourceResponse
 
 from delta_agent_core.changes.git_policy import as_commit_policy
+from delta_agent_core.cron import CronJob, CronStore
+from delta_agent_core.cron.parse import CronParseError
+from delta_agent_core.cron.runner import RunSkip, run_job
+from delta_agent_core.cron.scheduler import CronScheduler
 from delta_agent_core.engine.base import RunInput
+from delta_agent_core.notify import notify_confirm_request, notify_run_done
 from delta_agent_core.server.api import ReadOnlyApi
 from delta_agent_core.session import SessionService
 from delta_agent_core.tools.base import ConfirmResult
-from delta_agent_shared import ConfirmRequest
+from delta_agent_core.usage import UsageStore, normalize_range
+from delta_agent_shared import ConfirmRequest, StorageError
 
 from .sse import event_stream
 from .static import router as static_router
@@ -110,16 +117,36 @@ def _worker_task_json(t) -> dict[str, Any]:  # type: ignore[no-untyped-def]
     }
 
 
+class CronBody(BaseModel):
+    name: str
+    cron: str
+    prompt: str
+    cwd: str = "."
+    enabled: bool = True
+    max_cost_usd: float | None = None
+    permission: str = "default"
+    valid_from: str | None = None
+    valid_until: str | None = None
+
+
+class CronPatchBody(BaseModel):
+    enabled: bool
+
+
 def create_app(
     service: SessionService | None = None,
     *,
     project_root: str = ".",
+    cron_mode: str | None = None,
 ) -> FastAPI:
     """装配 FastAPI app。
 
     ``service`` 缺省时在 lifespan 内自建（Provider 走解析链，含
     ``DELTA_FAKE_PROVIDER``），confirm/ask_user 接 Web 挂起-恢复协议；
     注入时由调用方负责生命周期与交互通道（测试路径）。
+
+    ``cron_mode``：``auto`` 托管 cron 调度器 / ``off`` 关闭；缺省读环境变量
+    ``DELTA_CRON_MODE``（serve 命令写入），再缺省 auto。
     """
     owns_service = service is None
     created: SessionService | None = service
@@ -127,12 +154,19 @@ def create_app(
     runs: dict[str, asyncio.Task[None]] = {}
     pumps: dict[str, asyncio.Task[None]] = {}
     dispatchers: dict[str, Any] = {}  # project_id → RouterDispatcher（惰性装配）
+    if cron_mode is None:
+        import os
+
+        cron_mode = os.environ.get("DELTA_CRON_MODE", "auto")
+    scheduler_task: asyncio.Task[None] | None = None
 
     async def _web_confirm(request: ConfirmRequest) -> ConfirmResult:
         """Web 确认通道：挂起 future，等待 POST /confirm 恢复（挂起-恢复协议）。"""
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[ConfirmResult] = loop.create_future()
         pending_confirms[request.id] = fut
+        # F-33 桌面通知：confirm 回调触发点（入口层，fire-and-forget）
+        notify_confirm_request(request.tool, reason=request.reason)
         try:
             return await fut
         finally:
@@ -140,16 +174,21 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        nonlocal created
+        nonlocal created, scheduler_task
         if created is None:
             created = await SessionService.create(
                 project_root=project_root, confirm=_web_confirm, interactive=True
             )
         app.state.service = created
         app.state.api = ReadOnlyApi(created.store)
+        if cron_mode == "auto":
+            scheduler = CronScheduler(CronStore())
+            scheduler_task = asyncio.create_task(scheduler.run_forever())
         yield
         for pump in pumps.values():
             pump.cancel()
+        if scheduler_task is not None:
+            scheduler_task.cancel()
         if owns_service and created is not None:
             await created.close()
 
@@ -165,12 +204,19 @@ def create_app(
     async def _drain_run(session_id: str, text: str) -> None:
         """后台驱动一次引擎 run（事件由 SessionService 内部 publish 扇出）。"""
         svc = app.state.service
+        import time as _time
+
+        started = _time.monotonic()
+        ok = True
         try:
             async for _ in svc.send(session_id, RunInput(text=text)):
                 pass
         except Exception as exc:  # noqa: BLE001 — 后台 run 失败仅记日志
+            ok = False
             logger.warning("后台 run 失败 session=%s: %s", session_id, exc)
         finally:
+            # F-33 桌面通知：done finally 触发点（入口层，时长门控在 notifier）
+            notify_run_done(session_id, int((_time.monotonic() - started) * 1000), ok=ok)
             # F-27 Stop：每次 run 结束（含失败）触发
             if svc.hooks is not None and svc.hooks.has("Stop"):
                 try:
@@ -493,6 +539,97 @@ def create_app(
                 pass
         except Exception as exc:  # noqa: BLE001 — pump 失败仅记日志
             logger.warning("router pump 失败 session=%s: %s", session_id, exc)
+
+    # ── T13 P1-08：cron 定时任务 ──────────────────────────────────────────────
+    # 约定：不存在 → 404；运行中重复执行 → 409；请求非法 → 400
+
+    def _cron_store() -> CronStore:
+        return CronStore()
+
+    @app.get("/api/cron")
+    async def list_cron() -> dict[str, Any]:
+        jobs = _cron_store().load()
+        return {"jobs": [j.to_dict() for j in jobs]}
+
+    @app.post("/api/cron")
+    async def add_cron(body: CronBody) -> dict[str, Any]:
+        import uuid
+
+        if body.permission not in ("plan", "default", "yolo"):
+            raise HTTPException(status_code=400, detail="permission 仅支持 plan/default/yolo")
+        try:
+            job = _cron_store().add(
+                CronJob(
+                    id=uuid.uuid4().hex[:12],
+                    name=body.name,
+                    cron=body.cron,
+                    prompt=body.prompt,
+                    cwd=body.cwd,
+                    enabled=body.enabled,
+                    max_cost_usd=body.max_cost_usd,
+                    permission=body.permission,
+                    valid_from=body.valid_from,
+                    valid_until=body.valid_until,
+                )
+            )
+        except (StorageError, CronParseError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return job.to_dict()
+
+    @app.delete("/api/cron/{job_id}")
+    async def delete_cron(job_id: str) -> dict[str, bool]:
+        if not _cron_store().remove(job_id):
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return {"ok": True}
+
+    @app.patch("/api/cron/{job_id}")
+    async def patch_cron(job_id: str, body: CronPatchBody) -> dict[str, Any]:
+        job = _cron_store().set_enabled(job_id, body.enabled)
+        if job is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return job.to_dict()
+
+    @app.post("/api/cron/{job_id}/run")
+    async def run_cron(job_id: str) -> JSONResponse:
+        store = _cron_store()
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if job.running_token and not store._lock_stale(job):  # noqa: SLF001 — 同包装配
+            raise HTTPException(status_code=409, detail="任务正在运行中")
+        asyncio.create_task(_cron_run(job_id))
+        return JSONResponse({"accepted": job_id}, status_code=202)
+
+    async def _cron_run(job_id: str) -> None:
+        try:
+            outcome = await run_job(_cron_store(), job_id)
+            if isinstance(outcome, RunSkip):
+                logger.warning("cron 任务 %s 跳过：%s", job_id, outcome.reason)
+        except Exception as exc:  # noqa: BLE001 — 后台执行失败仅记日志
+            logger.warning("cron 任务 %s 执行异常: %s", job_id, exc)
+
+    # ── T13 P1-12：用量报告（snake_case 口径）────────────────────────────────
+
+    @app.get("/api/usage/summary")
+    async def usage_summary(range: str = "all", project_id: str | None = None) -> dict[str, Any]:
+        rng, _invalid = normalize_range(range)
+        api: ReadOnlyApi = app.state.api
+        report = await UsageStore(api.store).report(rng, project_id=project_id)
+        return {
+            "range": report.range,
+            "totals": report.totals.to_dict(),
+            "by_model": [{"model": m, **t.to_dict()} for m, t in report.by_model],
+            "by_project": [{"project_id": p, **t.to_dict()} for p, t in report.by_project],
+        }
+
+    @app.get("/api/usage/sessions")
+    async def usage_sessions(
+        range: str = "all", project_id: str | None = None, limit: int = 50
+    ) -> dict[str, Any]:
+        rng, _invalid = normalize_range(range)
+        api: ReadOnlyApi = app.state.api
+        sessions = await UsageStore(api.store).by_session(rng, project_id=project_id, limit=limit)
+        return {"sessions": [s.to_dict() for s in sessions]}
 
     return app
 

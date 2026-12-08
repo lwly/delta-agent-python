@@ -972,6 +972,17 @@ class SessionHub:
 
 **设计文档章节引用**：TS PRD.md L131 表、docs/prd-f22b-cron-workbuddy-ui.md、docs/design-f31-cost-report.md、docs/prd-f33-desktop-notify.md、本文档 §1.5 事件模型红线。
 
+#### T13 实施备注（2026-12-08）
+
+- **spawn argv 口径变更（记录在案）**：细化清单写 `delta-py run -p <prompt> --json`，实际 `run` 命令的任务为**位置参数**且 `-p` 已被 `--provider` 占用——spawn_executor 实际派生 `python -m delta_agent_cli run <prompt> --json`（完整重装配置 + 退出码协议 0–5 对齐 headless.py）；yolo 双 flag（`--permission yolo` + `--yolo`）与 `--max-cost` 仅在有值时附带。
+- **usage.model 迁移**：T10 已含 v9（`idx_usage_model_created`），本批**未新增迁移**（迁移号让位，v10 空缺由后续批次延续编号）。
+- 分级告警时序：`budget_warning`（take_alert，payload 带 `level`）在引擎 `budget.record` 后**立即**发出，先于本轮工具事件；已发分级告警的轮，轮前守卫不再重复预警（`warned` 置位）——`test_budget_warning_emitted_once` 口径不变，`test_budget_exhausted_graceful_stop` 事件顺序已按新口径更新（首事件为 budget_warning level=100）。
+- host confirm 通知点：ConfirmRequest 无 session_id，`notify_confirm_request(tool, reason)` 签名按此设计（CLI 侧同口径）；done 通知时长门控（min_duration_ms=30000）在 notifier 内，REPL 每轮 / headless finally / host `_drain_run` finally 三个入口层触发点均直接调用。
+- 交付文件超出六文件清单：`cron/` 共 6 文件（parse/store/spawn_executor/runner/scheduler/__init__）、`notify/` 4 文件（types 并入 config，实际 config/notifier/__init__）、`usage/` 2 文件（report/__init__）；CLI 侧 cron/notify/usage 三命令模块 + main.py 接线 + serve.py `--cron auto|off`（经 `DELTA_CRON_MODE` 环境变量转交 create_app，uvicorn.run 不支持 factory kwargs）。
+- `delta-py usage` 为**顶层命令**（非子命令分组）；host usage 端点响应 snake_case（决策口径），cron 端点 job 字段为 camelCase（与既有 host 序列化口径一致）。
+- 空表聚合 SUM 返回 NULL 已归零处理；`today` 边界取**本地时区 0 点**换算 UTC 后按 ISO 字符串比较。
+- 测试落位：tests/unit/cron（parse 24 例/store 16 例/runner+scheduler 15 例/server 7 例，文件名带 cron_ 前缀规避 basename 冲突）、unit/notify（19 例）、unit/usage（14 例，聚合手算对拍真实临时库）。
+
 ---
 
 ### T14（M4-Py 后续，细化）模型与输入：模型路由 + 项目 onboarding + 多模态（P1-13 + P1-18 + P1-21）

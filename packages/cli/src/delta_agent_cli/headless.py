@@ -21,6 +21,7 @@ import json
 from dataclasses import dataclass, field
 
 from delta_agent_core.engine.base import RunInput
+from delta_agent_core.notify import notify_run_done
 from delta_agent_core.session import SessionHandle, SessionService
 from delta_agent_shared import (
     EXIT_BUDGET_EXHAUSTED,
@@ -76,6 +77,9 @@ async def run_headless(
     （stdout 属输出契约，日志走 stderr）。
     """
     report = HeadlessReport(session_id=handle.session_id)
+    import time as _time
+
+    started = _time.monotonic()
     try:
         # F-27 SessionStart（fire-and-forget；headless 钩子失败不影响执行）
         if service.hooks is not None and service.hooks.has("SessionStart"):
@@ -105,6 +109,12 @@ async def run_headless(
             print(report.to_json())
         return exit_code
     finally:
+        # F-33 桌面通知：done finally 触发点（入口层，时长门控在 notifier）
+        notify_run_done(
+            handle.session_id,
+            int((_time.monotonic() - started) * 1000),
+            ok=report.status not in ("failed", "interrupted"),
+        )
         # F-27 Stop + SessionEnd：headless run 起止（ Stop 先于 SessionEnd）
         if service.hooks is not None:
             try:

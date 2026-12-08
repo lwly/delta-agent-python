@@ -34,6 +34,18 @@ class GuardResult:
     message: str
 
 
+@dataclass
+class BudgetAlert:
+    """分级告警（T13 P1-12）：经既有 budget_warning 事件 payload 增 level 承载。"""
+
+    level: str  # "50" / "80" / "100"
+    used_pct: float
+
+
+#: 分级阈值（升序）；``100`` 即耗尽线
+ALERT_THRESHOLDS: tuple[tuple[float, str], ...] = ((0.5, "50"), (0.8, "80"), (1.0, "100"))
+
+
 class BudgetManager:
     """会话级预算：默认 200k tokens / 5.0（成本币种与 Usage.cost 口径一致）。
 
@@ -53,6 +65,8 @@ class BudgetManager:
         self.used_input_tokens = 0
         self.used_output_tokens = 0
         self.used_cost = 0.0
+        #: 已告警的最高级别（None=未告警过）；每级一次、跨级跳变只发最高级
+        self._alerted_level: str | None = None
 
     @property
     def used_tokens(self) -> int:
@@ -102,3 +116,24 @@ class BudgetManager:
                 f"cost {self.used_cost:.4f}/{self.cost_budget}）"
             )
         return GuardResult(ok=True, warn=warn, used_pct=used_pct, message=msg)
+
+    def take_alert(self) -> BudgetAlert | None:
+        """引擎 record 后立即判定的分级告警状态机（T13，P1-12）。
+
+        - 阈值 50/80/100（used_pct 同 ``check()`` 口径：token 与 cost 取大）；
+        - **每级一次**：已达级别以下的跳变不重复发；
+        - **跨级跳变只发最高级**：如 40%→95% 只发 80 级。
+        """
+        token_pct = self.used_tokens / self.token_budget if self.token_budget else 0.0
+        cost_pct = self.used_cost / self.cost_budget if self.cost_budget else 0.0
+        used_pct = max(token_pct, cost_pct)
+        current: str | None = None
+        for threshold, level in ALERT_THRESHOLDS:
+            if used_pct >= threshold:
+                current = level
+            else:
+                break
+        if current is None or current == self._alerted_level:
+            return None
+        self._alerted_level = current
+        return BudgetAlert(level=current, used_pct=used_pct)

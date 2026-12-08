@@ -61,6 +61,9 @@ class AgentEvent(CamelModel):
     ms: int | None = None
     request: ConfirmRequest | None = None
     used_pct: float | None = None
+    #: 预算分级告警级别（budget_warning 专属，T13：50/80/100；TS 版用独立
+    #: budget_alert 事件承载，Python 版按事件模型红线复用本事件不新增类型）
+    level: str | None = None
     before_tokens: int | None = None
     after_tokens: int | None = None
     usage: UsageSummary | None = None

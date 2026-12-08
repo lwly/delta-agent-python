@@ -20,6 +20,7 @@ FILES: dict[str, str] = {
     "models": "models.json",
     "mcp": "mcp.json",
     "cron": "cron.json",
+    "notify": "notify.json",
     "hooks": "hooks.json",
     "sandbox": "sandbox.json",
     "db": "agent.db",

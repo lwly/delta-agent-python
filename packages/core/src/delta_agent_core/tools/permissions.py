@@ -37,6 +37,11 @@ TOOL_CAPABILITY: dict[str, Capability] = {
     "edit_file": "write",
     "run_command": "exec",
     "run_tests": "exec",
+    # T08 批次新增 4 工具：纯内存/库内操作，按 read 档（不触发 plan 模式拒绝）
+    "load_skill": "read",
+    "unload_skill": "read",
+    "save_memory": "read",
+    "recall_memory": "read",
 }
 
 

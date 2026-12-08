@@ -87,7 +87,7 @@ def test_mcp_attach_scripted_roundtrip(mcp_env: dict[str, Path]) -> None:
     report = parse_json_report(r.stdout)
     assert report is not None
     assert "E2E_FAKE_DONE" in str(report["result"])
-    tool_calls = report["tool_calls"]
+    tool_calls = report["toolCalls"]
     assert isinstance(tool_calls, list)
     assert any(t["name"] == "mcp__e2e__echo" for t in tool_calls)  # type: ignore[index]
 

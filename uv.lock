@@ -472,6 +472,7 @@ version = "0.1.0"
 source = { editable = "packages/cli" }
 dependencies = [
     { name = "delta-agent-core" },
+    { name = "delta-agent-host" },
     { name = "rich" },
     { name = "typer" },
 ]
@@ -479,6 +480,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "delta-agent-core", editable = "packages/core" },
+    { name = "delta-agent-host", editable = "packages/host" },
     { name = "rich", specifier = ">=13" },
     { name = "typer", specifier = ">=0.12" },
 ]
@@ -516,10 +518,18 @@ version = "0.1.0"
 source = { editable = "packages/host" }
 dependencies = [
     { name = "delta-agent-core" },
+    { name = "fastapi" },
+    { name = "sse-starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "delta-agent-core", editable = "packages/core" }]
+requires-dist = [
+    { name = "delta-agent-core", editable = "packages/core" },
+    { name = "fastapi", specifier = ">=0.115" },
+    { name = "sse-starlette", specifier = ">=2" },
+    { name = "uvicorn", specifier = ">=0.30" },
+]
 
 [[package]]
 name = "delta-agent-python"
@@ -573,6 +583,24 @@ dependencies = [
 requires-dist = [
     { name = "pydantic", specifier = ">=2" },
     { name = "pydantic-settings", specifier = ">=2" },
+]
+
+[[package]]
+name = "fastapi"
+version = "0.165.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "annotated-doc" },
+    { name = "anyio" },
+    { name = "opentelemetry-api" },
+    { name = "pydantic" },
+    { name = "starlette" },
+    { name = "typing-extensions" },
+    { name = "typing-inspection" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a4/c9/de721ad29209ed50c8a364d119462c02ff49e53c9116f31586f2b8443766/fastapi-0.165.2.tar.gz", hash = "sha256:ffafd88c235d7b710f37f4192ad1cb66ec893ca58dc4af7df7d40914ea703f16", size = 558982, upload-time = "2026-12-05T12:53:15.935Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/47/8b/384714796410f3b953ecd5487ba70d0df8ee5dd9021dd9165e598f962e16/fastapi-0.165.2-py3-none-any.whl", hash = "sha256:152bb705f68001b485d84082cd542b33629515ec6c17038e4bc868581de8a8c1", size = 160295, upload-time = "2026-12-05T12:53:14.663Z" },
 ]
 
 [[package]]

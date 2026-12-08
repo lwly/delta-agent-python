@@ -100,6 +100,65 @@ CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id, seq);
 """
 
 
+# v4：三层记忆表（T08，P1-02）。layer ∈ l1/l2/l3（l1 用户级、l2 动态、l3 项目级；
+# l1 的 project_id 固定 USER_SCOPE，不挂具体项目）。
+MIGRATION_V4_MEMORIES = """
+CREATE TABLE IF NOT EXISTS memories (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  layer TEXT NOT NULL DEFAULT 'l2',
+  content TEXT NOT NULL,
+  keywords_json TEXT NOT NULL DEFAULT '[]',
+  score REAL NOT NULL DEFAULT 0,
+  access_count INTEGER NOT NULL DEFAULT 0,
+  last_accessed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT DEFAULT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memories_project ON memories(project_id, layer);
+"""
+
+
+# v5：messages 全文检索（T08，P1-04）。FTS5 trigram tokenizer（SQLite ≥3.34）；
+# content_json 存的是 Message JSON，索引列取 json_extract 的纯文本 content。
+# 不支持 FTS5 的环境降级为空迁移（检索走 LIKE 兜底，见 session/search.py）。
+MIGRATION_V5_MESSAGES_FTS = """
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  content,
+  content='messages',
+  content_rowid='id',
+  tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, content)
+  VALUES (new.id, json_extract(new.content_json, '$.content'));
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content)
+  VALUES ('delete', old.id, json_extract(old.content_json, '$.content'));
+END;
+"""
+
+MIGRATION_V5_NO_FTS = """
+SELECT 0;
+"""
+
+
+def _fts5_supported() -> bool:
+    try:
+        import sqlite3
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            conn.execute("CREATE VIRTUAL TABLE t USING fts5(content, tokenize='trigram')")
+            return True
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001 — 任何失败都按不支持处理，走 LIKE 兜底
+        return False
+
+
 @dataclass(frozen=True)
 class Migration:
     """单条迁移：``version`` 即应用后的 user_version 值，SQL 必须幂等。"""
@@ -115,6 +174,12 @@ MIGRATIONS: list[Migration] = [
     # 而不是静默错序
     Migration(version=2, name="messages-unique-session-seq", sql=MIGRATION_V2_MESSAGE_SEQ_UNIQUE),
     Migration(version=3, name="plan-tasks-table", sql=MIGRATION_V3_TASKS),
+    Migration(version=4, name="memories-table", sql=MIGRATION_V4_MEMORIES),
+    Migration(
+        version=5,
+        name="messages-fts",
+        sql=MIGRATION_V5_MESSAGES_FTS if _fts5_supported() else MIGRATION_V5_NO_FTS,
+    ),
 ]
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

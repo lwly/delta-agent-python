@@ -6,7 +6,11 @@
 
 from .config import DIR_NAME, FILES, ConfigDirs
 from .errors import (
+    EXIT_BUDGET_EXHAUSTED,
+    EXIT_ENGINE_FATAL,
     EXIT_GENERIC_ERROR,
+    EXIT_INTERRUPTED,
+    EXIT_MAX_TURNS,
     EXIT_OK,
     BudgetExceededError,
     DeltaError,
@@ -35,6 +39,12 @@ from .types import (
 __all__ = [
     "DIR_NAME",
     "FILES",
+    "EXIT_BUDGET_EXHAUSTED",
+    "EXIT_ENGINE_FATAL",
+    "EXIT_GENERIC_ERROR",
+    "EXIT_INTERRUPTED",
+    "EXIT_MAX_TURNS",
+    "EXIT_OK",
     "AgentError",
     "AgentEvent",
     "BudgetExceededError",

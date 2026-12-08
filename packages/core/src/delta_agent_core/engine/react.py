@@ -36,6 +36,7 @@ from ..context.budget import BudgetManager, UsageDelta
 from ..context.compressor import ContextCompressor
 from ..llm.provider import ChatRequest, LLMProvider
 from ..llm.toolcall_accum import ToolCallAccumulator
+from ..memory.store import MemoryStore
 from ..prompts.assembler import PromptAssembler
 from ..prompts.layers import PromptContext
 from ..prompts.overrides import OverrideSet
@@ -59,6 +60,7 @@ class ReactEngine(AgentEngine):
         heal_retries: int = 2,
         overrides: OverrideSet | None = None,
         model: str = "",
+        memory: MemoryStore | None = None,
     ) -> None:
         self.provider = provider
         self.registry = registry
@@ -69,6 +71,7 @@ class ReactEngine(AgentEngine):
         self.heal_retries = heal_retries
         self.overrides = overrides
         self.model = model
+        self.memory = memory
 
     async def run(self, input: RunInput, ctx: RunContext) -> AsyncIterator[AgentEvent]:
         tool_ctx = input.tool_ctx or ToolContext(
@@ -78,6 +81,7 @@ class ReactEngine(AgentEngine):
         # 不改写实例状态（引擎实例跨 run 复用，实例污染属缺陷）
         max_turns = min(self.max_turns, ctx.max_turns)
         messages: list[Message] = [*input.history, Message(role="user", content=input.text)]
+        memory_entries = await self._recall_memories(input.text, ctx, tool_ctx)
         total_input = 0
         total_output = 0
         warned = False
@@ -96,7 +100,7 @@ class ReactEngine(AgentEngine):
                 yield AgentEvent(type="budget_warning", turn=turn, used_pct=guard.used_pct)
 
             system = self.assembler.assemble(
-                self._prompt_ctx(ctx, tool_ctx), self.overrides
+                self._prompt_ctx(ctx, tool_ctx, memory_entries), self.overrides
             )
             req = ChatRequest(
                 messages=messages,
@@ -215,7 +219,13 @@ class ReactEngine(AgentEngine):
         for event in self._finish(max_turns, total_input, total_output, "已达最大轮次上限"):
             yield event
 
-    def _prompt_ctx(self, ctx: RunContext, tool_ctx: ToolContext) -> PromptContext:
+    def _prompt_ctx(
+        self,
+        ctx: RunContext,
+        tool_ctx: ToolContext,
+        memory_entries: list[str] | None = None,
+    ) -> PromptContext:
+        skills = tool_ctx.skills
         return PromptContext(
             mode=ctx.mode,
             cwd=tool_ctx.project_root,
@@ -224,7 +234,19 @@ class ReactEngine(AgentEngine):
             project_root=tool_ctx.project_root,
             tool_specs=self.registry.definitions(),
             todos=list(tool_ctx.todos),
+            skill_listings=skills.listings() if skills is not None else [],
+            loaded_skills=skills.loaded_texts() if skills is not None else [],
+            memory_entries=memory_entries or [],
         )
+
+    async def _recall_memories(
+        self, query: str, ctx: RunContext, tool_ctx: ToolContext
+    ) -> list[str]:
+        """run 前按用户输入召回记忆（T08 P1-02）；未接入返回空。"""
+        if self.memory is None:
+            return []
+        entries = await self.memory.recall(query, project_id=ctx.project_id, limit=5)
+        return [f"[{e.layer}] {e.content}" for e in entries]
 
     def system_text(self, ctx: RunContext, tool_ctx: ToolContext) -> str:
         """组装一次完整 system prompt（供 Plan/Multi-Agent 的规划/检查调用复用）。"""

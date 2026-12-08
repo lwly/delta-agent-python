@@ -41,9 +41,11 @@ from ..engine.react import ReactEngine
 from ..llm.provider import LLMProvider
 from ..mcp.config import McpServerConfig, load_mcp_config
 from ..mcp.manager import McpManager
+from ..memory.store import MemoryStore
 from ..prompts.assembler import PromptAssembler
 from ..providers.resolver import resolve_provider
 from ..server.hub import SessionHub
+from ..skills.layered import SkillState
 from ..tools.base import AskUserResponder, ConfirmResponder, ToolContext
 from ..tools.permissions import PermissionGateway, PermissionPolicy
 from ..tools.registry import ToolRegistry
@@ -106,6 +108,8 @@ class SessionService:
         self._token_budget = token_budget
         self._cost_budget = cost_budget
         self._hubs: dict[str, EngineHub] = {}
+        #: 三层记忆存储（memories 表，与 sessions 同库同连接；T08 P1-02）
+        self._memory: MemoryStore | None = None
         #: 运行中会话注册表 + 事件扇出（host 侧经 service.hub.fanout 消费）
         self.hub = SessionHub()
         #: 最近一次 send 是否触达预算硬停（供 CLI 决定退出码）
@@ -133,6 +137,7 @@ class SessionService:
             if provider is None:
                 provider = resolve_provider(provider_id)
             service = cls(store, provider, **kwargs)
+            service._memory = MemoryStore(store.conn)
             if service._mcp_manager is None:
                 configs: dict[str, McpServerConfig] = {}
                 try:
@@ -153,6 +158,10 @@ class SessionService:
         if self._mcp_manager is not None:
             await self._mcp_manager.disconnect_all()
         await self.store.close()
+
+    def set_confirm(self, responder: ConfirmResponder) -> None:
+        """接入确认通道（host Web 挂起-恢复协议用；须在首次 send 前调用）。"""
+        self._confirm = responder
 
     # ── 项目/会话管理 ─────────────────────────────────────────────────────────
 
@@ -222,6 +231,8 @@ class SessionService:
             session_id=session_id,
             project_id=row.project_id,
             project_root=self._project_root,
+            memory=self._memory,
+            skills=SkillState(self._project_root),
             **tool_ctx_kwargs,
         )
         ctx = RunContext(
@@ -321,6 +332,7 @@ class SessionService:
                     compressor=ContextCompressor(),
                     max_turns=self._max_turns,
                     model=self._model,
+                    memory=self._memory,
                 ),
             )
             hub.register(

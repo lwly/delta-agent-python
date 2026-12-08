@@ -1,19 +1,25 @@
-"""delta-py CLI 入口（T05）：Typer app + 唯一 asyncio.run 收口（各命令内部）。"""
+"""delta-py CLI 入口（T05/T08）：Typer app + 唯一 asyncio.run 收口（各命令内部）。"""
 
 from __future__ import annotations
 
 import typer
 
-from .commands import chat, mcp, models, resume
+from .commands import chat, mcp, models, replay, resume, run, serve
 
 app = typer.Typer(
     name="delta-py",
-    help="delta-agent Python 版 —— AI Coding Agent CLI（M2：chat / resume / models / mcp）。",
+    help=(
+        "delta-agent Python 版 —— AI Coding Agent CLI"
+        "（M4：chat / run / replay / models / mcp / serve）。"
+    ),
     no_args_is_help=True,
 )
 
 app.command(name="chat")(chat.chat)
+app.command(name="run")(run.run)
 app.command(name="resume")(resume.resume)
+app.command(name="replay")(replay.replay)
+app.command(name="serve")(serve.serve)
 app.add_typer(models.app)
 app.add_typer(mcp.app)
 

@@ -5,6 +5,9 @@ description = "delta-agent Python — serve runtime (FastAPI host, M4/T08; fasta
 requires-python = ">=3.11"
 dependencies = [
     "delta-agent-core",
+    "fastapi>=0.115",
+    "sse-starlette>=2",
+    "uvicorn>=0.30",
 ]
 
 [tool.uv.sources]

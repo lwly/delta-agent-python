@@ -53,6 +53,11 @@ class PromptContext(CamelModel):
     tool_specs: list[ToolSpec] = []
     session_digest: str = ""
     todos: list[TodoItem] = []
+    #: L5 Skills：可用清单（第一阶段）与已加载全文（第二阶段），T08 P1-03
+    skill_listings: list[str] = []
+    loaded_skills: list[str] = []
+    #: L6 Memory：召回注入条目，T08 P1-02
+    memory_entries: list[str] = []
 
 
 class PromptSection(CamelModel):
@@ -127,23 +132,41 @@ class ToolsLayer(PromptLayer):
 
 
 class SkillsLayer(PromptLayer):
-    """L5 Skills 层：M1 占位（真实加载属 T08）。"""
+    """L5 Skills 层（T08 P1-03）：两阶段按需加载——第一阶段只列清单，
+    第二阶段注入 ``load_skill`` 已加载的全文；无 Skill 时保持占位文案。"""
 
     layer = "skills"
 
     def build(self, ctx: PromptContext) -> PromptSection:
-        return PromptSection(
-            layer="skills", text="（Skills 功能属后续里程碑，当前未加载）", static=True
-        )
+        parts: list[str] = []
+        if ctx.skill_listings:
+            parts.append(
+                "可用 Skills（按需经 load_skill 工具加载全文）：\n"
+                + "\n".join(f"- {item}" for item in ctx.skill_listings)
+            )
+        if ctx.loaded_skills:
+            parts.append(
+                "已加载 Skills（经 unload_skill 卸载）：\n" + "\n\n".join(ctx.loaded_skills)
+            )
+        if not parts:
+            return PromptSection(
+                layer="skills", text="（未发现可用 Skills，功能属 T08 批次）", static=True
+            )
+        return PromptSection(layer="skills", text="\n\n".join(parts))
 
 
 class MemoryLayer(PromptLayer):
-    """L6 Memory 层：M1 占位（真实记忆属 T08）。"""
+    """L6 Memory 层（T08 P1-02）：召回注入（top-N）；无注入时保持占位文案。"""
 
     layer = "memory"
 
     def build(self, ctx: PromptContext) -> PromptSection:
-        return PromptSection(layer="memory", text="（长期记忆功能属后续里程碑）", static=True)
+        if not ctx.memory_entries:
+            return PromptSection(layer="memory", text="（无相关长期记忆）", static=True)
+        text = "相关长期记忆（recall_memory 可检索更多）：\n" + "\n".join(
+            f"- {entry}" for entry in ctx.memory_entries
+        )
+        return PromptSection(layer="memory", text=text)
 
 
 class SessionLayer(PromptLayer):

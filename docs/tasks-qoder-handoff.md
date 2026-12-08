@@ -717,6 +717,62 @@ class SessionHub:
 
 ---
 
+### T08（M4-Py，细化）核心六项批次：Web host + headless 完整协议 + 记忆/Skills/检索/回放
+
+> 本节为 T08 粗粒度条目的开工再分解（2026-12-08，Qoder 追加）。设计文档未给出字段级定义的部分按 §5.5 原则最小实现，差异记录在下方「决策口径」。
+
+#### 拍板记录（2026-12-08，用户确认）
+
+- **批次范围**：核心六项 P1-01（Web host 后端链路）+ P1-02（记忆）+ P1-03（Skills）+ P1-04（检索）+ P1-05（回放）+ P1-06（headless 完整协议）。P1-07～P1-24（容器沙箱/cron/变更管理/Hook/TUI 等）**不在本批次**，后续按需分批实施。
+- **N8**：host 先交付 API+SSE 后端链路；`static.py` 为占位（返回说明页），`packages/web` 前端形态后续拍板，本批次不建。
+
+#### 交付内容
+
+| 文件 | 职责要点 |
+|---|---|
+| `session/migrations.py` | 追加 v4 `memories-table`（memories 表：id/project_id/layer/content/keywords_json/score/access_count/last_accessed_at/created_at/updated_at/deleted_at + idx_memories_project）与 v5 `messages-fts`（messages_fts FTS5 虚表 + 触发器同步） |
+| `memory/store.py` | `MemoryStore`：三层记忆统一存储（layer=l1/l2/l3）；`save`（L2 走去重→配额→淘汰管线）/ `recall`（评分 = 关键词命中 + recency + access_count，取 top-N 并累加 access_count）|
+| `memory/{l1,l2,l3}.py` | 层适配：L1 用户级长期事实、L2 动态记忆管线主体、L3 项目级记忆；各层约 30 行薄封装调 store |
+| `tools/builtin/{save_memory,recall_memory}.py` | 两工具注册（19 工具口径再补齐 2 个）；`save_memory(content, keywords?)` / `recall_memory(query, limit?)` |
+| `skills/loader.py` | SKILL.md 发现与解析：扫描用户级 `~/.delta-py/skills/*/SKILL.md` 与项目级 `<root>/.delta-py/skills/*/SKILL.md`；frontmatter（name/description）+ 正文 |
+| `skills/layered.py` | 三层覆盖合并（用户级 < 项目级 < 会话级）+ 会话内已加载集合（load/unload 状态管理） |
+| `tools/builtin/{load_skill,unload_skill}.py` | 两阶段按需加载：L5 只列清单，`load_skill(name)` 全文入会话上下文，`unload_skill(name)` 卸载 |
+| `prompts/layers.py` | L5/L6 从占位转真实内容：Skills 层 = 可用清单 + 已加载全文；Memory 层 = 召回 top-N 注入 |
+| `engine/react.py` | `_prompt_ctx` 增补 memory/skill 注入（经可选回调，未注入保持占位行为）；`PromptContext` 增字段 |
+| `session/search.py` | `SearchService`：FTS5 全文检索（messages）；语义向量通道以接口占位，embedding 不可用降级全文 |
+| `cli/headless.py` | 完整退出码 0–5 协议 + HeadlessReport 扩展（exit_code/error_code 字段） |
+| `cli/commands/run.py` | `delta-py run "任务" [--json]` headless 专用入口（--json 默认开） |
+| `cli/commands/replay.py` | `delta-py replay <session_id>`：按 user 消息切分任务边界的时间线回放（Rich 渲染） |
+| `server/api.py` | 只读 API 服务层（供 host 消费）：项目/会话列表、会话消息、usage 聚合、全文检索桥接 |
+| `packages/host/src/delta_agent_host/{app,sse,static}.py` | FastAPI 装配 + lifespan（SessionService 生命周期，仅 127.0.0.1）；AgentEvent → `text/event-stream`（sse-starlette，data 为 `model_dump(by_alias=True)` JSON）；静态托管占位 |
+| CLI `commands/serve.py` + `main.py` | `delta-py serve [--port 8107]`（uvicorn 启动 host app；cli 依赖 host 包，依赖方向 cli→host→core 单向不破坏） |
+| `tests/unit/memory/` `tests/unit/skills/` | 去重/配额/淘汰/召回评分；SKILL.md 解析/覆盖优先级/两阶段加载 |
+| `tests/unit/session/test_search.py` | FTS5 中英文命中、embedding 降级路径 |
+| `tests/unit/cli/test_headless.py` | 退出码 0–5 六类路径断言 |
+| `tests/unit/host/` | ASGI TestClient：创建会话→发消息→SSE 收 AgentEvent→done 关流；只读 API；confirm 挂起-恢复 |
+| `tests/unit/cli/test_replay.py` | 按 user 消息切分边界断言 |
+
+#### 决策口径（设计文档缺口的最小实现，如需变更回写本文档）
+
+- **退出码 0–5 判定**（errors.py 占位常量落地；TS prd-f29 不可得，按 errors.py 注释口径）：0 成功；1 配置/一般错误（Provider 解析失败、会话编排异常）；2 引擎致命（error 事件终止且非轮次上限）；3 达最大轮次上限（ReactEngine 终止文案「已达最大轮次上限」为判定契约）；4 预算耗尽（`service.budget_exhausted`）；5 SIGINT（KeyboardInterrupt）。headless 确认通道 fail-safe 自动拒绝维持 T05 口径。
+- **记忆三层语义**：L1 用户级长期事实（跨项目）、L2 动态记忆（会话中经 save_memory 写入的短期工作记忆，走去重→配额→淘汰）、L3 项目级记忆。自动提炼队列（PRD P1-02 尾注）不在本批次。配额默认 200 条/项目，淘汰按 score 最低。
+- **Skills 两阶段**：L5 层只注入清单（name + description）；`load_skill` 把全文注入后续轮次（会话级集合），`unload_skill` 移除。SKILL.md frontmatter 用简单 `key: value` 解析，不引入 YAML 依赖。
+- **FTS5 tokenizer**：中文按 unicode61 整串成 token 无法子串命中，采用 `trigram` tokenizer（SQLite ≥3.34 自带）；FTS5 不可用（老 SQLite）降级 LIKE 全表扫。语义向量通道仅留接口（`semantic()` 返回空 + 降级标记），不引入 embedding 依赖。
+- **host 会话链路（时序②）**：`POST /api/sessions` 创建 → `POST /api/sessions/{id}/messages` 发消息（引擎事件经 SessionHub.publish 扇出）→ `GET /api/sessions/{id}/events`（SSE 消费 fanout）→ done 关流。confirm 挂起-恢复：`POST /api/sessions/{id}/confirm` 回传 ConfirmResult（future map 协议）。host 不落任何存储，全部经 SessionService/只读 API。
+- **事件模型红线不变**：不新增 AgentEvent 类型；回放按 user 消息切分边界纯 CLI 层渲染逻辑。
+
+#### T08 验收标准
+
+1. `tests/unit/host/`：ASGI 下创建会话 → 发消息 → SSE 收到 AgentEvent（含 text_delta/tool_result/done）→ done 关流；只读 API 断言；confirm 挂起-恢复往返通过。
+2. headless：`delta run "任务" --json` 六类退出码路径单测断言；JSON 报告含 status/session_id/result/tool_calls/usage/error_code。
+3. 记忆：去重→配额→淘汰单测全绿；save→recall 往返；L6 层召回注入断言。
+4. Skills：SKILL.md 解析、三层覆盖优先级、两阶段加载（未加载时 L5 仅清单）断言全绿。
+5. 检索：FTS5 中英文命中断言；embedding 通道缺省降级全文仍可用。
+6. 回放：按 user 消息切分任务边界断言。
+7. 全仓 `uv run pytest && uv run ruff check . && uv run mypy packages` 回归全绿；隔离红线自检（全仓 grep 无 `~/.delta/`（非 `-py`）读写路径）。
+
+---
+
 ## 3. 任务依赖图
 
 ```mermaid

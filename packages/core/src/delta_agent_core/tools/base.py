@@ -16,6 +16,9 @@ from pydantic import ConfigDict, Field
 from delta_agent_shared.errors import DeltaError
 from delta_agent_shared.types import CamelModel, ConfirmRequest, ToolResult
 
+from ..memory.store import MemoryStore
+from ..skills.layered import SkillState
+
 ToolDanger = Literal["safe", "confirm", "yolo_only"]
 
 
@@ -70,6 +73,10 @@ class ToolContext(CamelModel):
     ask_user: AskUserResponder = _default_ask_user
     """todo_write 的共享待办列表（会话级可变状态）"""
     todos: list[TodoItem] = Field(default_factory=list)
+    #: 记忆存储（T08 P1-02；save_memory/recall_memory 消费，None = 未接入）
+    memory: MemoryStore | None = None
+    #: Skills 会话状态（T08 P1-03；load_skill/unload_skill 消费，None = 未接入）
+    skills: SkillState | None = None
     default_timeout_ms: int | None = None
 
 

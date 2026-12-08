@@ -79,11 +79,11 @@ def test_scripted_success_zero_network(e2e_env: dict[str, Path]) -> None:
     report = parse_json_report(r.stdout)
     assert report is not None
     assert "E2E_FAKE_DONE" in str(report["result"])
-    tool_calls = report["tool_calls"]
+    tool_calls = report["toolCalls"]
     assert isinstance(tool_calls, list)
     assert any(t["name"] == "read_file" for t in tool_calls)  # type: ignore[index]
     usage = report["usage"]
-    assert isinstance(usage, dict) and usage["input_tokens"] > 0  # type: ignore[operator]
+    assert isinstance(usage, dict) and usage["inputTokens"] > 0  # type: ignore[operator]
 
     # 会话落库于 <隔离HOME>/.delta-py/agent.db
     db = e2e_env["home"] / ".delta-py" / "agent.db"
@@ -100,21 +100,23 @@ def test_scripted_success_zero_network(e2e_env: dict[str, Path]) -> None:
     assert not (e2e_env["home"] / ".delta").exists()
 
 
-def test_error_mode_exit_1(e2e_env: dict[str, Path]) -> None:
+def test_error_mode_exit_2_engine_fatal(e2e_env: dict[str, Path]) -> None:
+    # T08/P1-06：Provider 致命 error 事件 → 退出码 2（引擎致命），非骨架期 1
     r = run_cli(["chat", "任务", "--json"], e2e_env, fake_provider="error")
-    assert r.returncode == 1
+    assert r.returncode == 2
     report = parse_json_report(r.stdout)
     assert report is not None and report["status"] == "failed"
+    assert report["errorCode"] == "engine_fatal"
 
 
 def test_burn_mode_graceful_budget_stop(e2e_env: dict[str, Path]) -> None:
     r = run_cli(["chat", "任务", "--json"], e2e_env, fake_provider="burn")
-    # 骨架期预算耗尽优雅终止输出摘要；退出码 4 语义属 T08/N5 拍板
-    assert r.returncode == 1
+    # T08/P1-06：预算耗尽优雅终止输出摘要，退出码 4
+    assert r.returncode == 4
     report = parse_json_report(r.stdout)
     assert report is not None
     assert "预算耗尽" in str(report["result"])
-    assert report["usage"] and report["usage"]["input_tokens"] > 0  # type: ignore[operator]
+    assert report["usage"] and report["usage"]["inputTokens"] > 0  # type: ignore[operator]
 
 
 def test_no_provider_config_error_exit_1(e2e_env: dict[str, Path]) -> None:
@@ -126,7 +128,7 @@ def test_no_provider_config_error_exit_1(e2e_env: dict[str, Path]) -> None:
 def test_resume_continues_scripted_scene(e2e_env: dict[str, Path]) -> None:
     first = run_cli(["chat", "第一轮任务", "--json"], e2e_env, fake_provider="scripted")
     assert first.returncode == 0
-    session_id = str(parse_json_report(first.stdout)["session_id"])  # type: ignore[index]
+    session_id = str(parse_json_report(first.stdout)["sessionId"])  # type: ignore[index]
 
     second = run_cli(
         ["resume", session_id],
@@ -166,7 +168,7 @@ def test_mode_scripted_smoke(
     assert report is not None
     assert "E2E_FAKE_DONE" in str(report["result"])
     # 规划/编排首轮收到 tool_call 而非 JSON → 回退单节点路径，工具照常执行
-    tool_calls = report["tool_calls"]
+    tool_calls = report["toolCalls"]
     assert isinstance(tool_calls, list)
     assert any(t["name"] == "read_file" for t in tool_calls)  # type: ignore[index]
 
@@ -181,11 +183,11 @@ def test_mode_scripted_smoke(
         conn.close()
 
 
-def test_mode_error_path_exit_1(e2e_env: dict[str, Path]) -> None:
+def test_mode_error_path_exit_2(e2e_env: dict[str, Path]) -> None:
     r = run_cli(
         ["chat", "任务", "--json", "--mode", "plan-execute"], e2e_env, fake_provider="error"
     )
-    assert r.returncode == 1
+    assert r.returncode == 2
     report = parse_json_report(r.stdout)
     assert report is not None and report["status"] == "failed"
 

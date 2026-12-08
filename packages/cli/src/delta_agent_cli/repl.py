@@ -19,10 +19,54 @@ from delta_agent_shared import DeltaError
 from .ui.renderer import StreamRenderer
 
 _SLASH_HELP = """斜杠命令：
-  /help    显示本帮助
-  /plan    Plan-and-Execute 模式（占位：属 T07）
-  /search  会话检索（占位：属 T08）
-  /exit    退出（或 Ctrl+C / Ctrl+D）"""
+  /help      显示本帮助
+  /plan      Plan-and-Execute 模式（占位：属 T07）
+  /search    会话检索（占位：属 T08）
+  /changes   本会话文件变更 diff 汇总（T09）
+  /rollback [检查点ID]
+             回滚本会话文件变更（缺省回滚全部，含确认）
+  /exit      退出（或 Ctrl+C / Ctrl+D）"""
+
+
+async def _slash_changes(con: Console, service: SessionService, session_id: str) -> None:
+    from rich.table import Table
+
+    summary = await service.changes.summary(session_id)
+    if not summary.files:
+        con.print("[dim]本会话暂无文件变更快照[/dim]")
+        return
+    table = Table(title="文件变更")
+    table.add_column("检查点")
+    table.add_column("文件")
+    table.add_column("工具")
+    table.add_column("状态")
+    for f in summary.files:
+        table.add_row(
+            str(f.id),
+            f.path,
+            f.tool,
+            "[yellow]已回滚[/yellow]" if f.rolled_back else "[green]生效中[/green]",
+        )
+    con.print(table)
+    con.print(f"共 {summary.total} 条：生效中 {summary.pending}，已回滚 {summary.rolled_back}")
+
+
+async def _slash_rollback(
+    con: Console, service: SessionService, session_id: str, before_id: int | None
+) -> None:
+    scope = f"检查点 {before_id} 及其后变更" if before_id is not None else "全部文件变更"
+    answer = con.input(f"确认回滚本会话的{scope}？[y/N] ")
+    if answer.strip().lower() not in ("y", "yes"):
+        con.print("[dim]已取消[/dim]")
+        return
+    work_root = await service.resolve_work_root(session_id)
+    result = await service.changes.rollback_to(session_id, work_root, before_id=before_id)
+    for err in result.errors:
+        con.print(f"[red]{err}[/red]")
+    for path in result.restored:
+        con.print(f"[green]已恢复[/green] {path}")
+    if result.ok:
+        con.print(f"[bold]回滚完成：{len(result.rolled_back_ids)} 条变更已恢复[/bold]")
 
 
 async def run_repl(
@@ -60,6 +104,20 @@ async def run_repl(
                 con.print(
                     f"[yellow]占位命令：{text[1:]} 属后续里程碑（T07/T08），尚未实现。[/yellow]"
                 )
+                continue
+            if text == "/changes":
+                await _slash_changes(con, service, handle.session_id)
+                continue
+            if text.startswith("/rollback"):
+                arg = text[len("/rollback"):].strip()
+                before_id: int | None = None
+                if arg:
+                    try:
+                        before_id = int(arg)
+                    except ValueError:
+                        con.print("[red]/rollback 参数需为检查点 ID（整数）[/red]")
+                        continue
+                await _slash_rollback(con, service, handle.session_id, before_id)
                 continue
             con.print(f"[red]未知命令 {text}（/help 查看可用命令）[/red]")
             continue

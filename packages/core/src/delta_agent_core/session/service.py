@@ -33,11 +33,15 @@ from delta_agent_shared import (
     ToolCall,
 )
 
+from ..changes.git_policy import GitCommitPolicy, evaluate_commit_policy
+from ..changes.store import FileChangeStore
 from ..context.budget import BudgetManager
 from ..context.compressor import ContextCompressor
 from ..engine.base import RunInput
 from ..engine.hub import EngineHub
 from ..engine.react import ReactEngine
+from ..git.run import GitOutcome, current_branch, suggest_branch_name
+from ..git.worktree import WorktreeManager, worktree_path_for
 from ..llm.provider import LLMProvider
 from ..mcp.config import McpServerConfig, load_mcp_config
 from ..mcp.manager import McpManager
@@ -53,6 +57,7 @@ from .store import SessionRow, SessionStore
 from .tasks import PlanTaskStore
 
 _ENGINE_NOT_FOUND = "session_not_found"
+_SESSION_RUNNING = "session_running"
 
 logger = logging.getLogger("delta_agent_core.session")
 
@@ -110,6 +115,10 @@ class SessionService:
         self._hubs: dict[str, EngineHub] = {}
         #: 三层记忆存储（memories 表，与 sessions 同库同连接；T08 P1-02）
         self._memory: MemoryStore | None = None
+        #: 文件变更存储（file_changes 表，T09 P1-09；write/edit 工具写前快照）
+        self.changes = FileChangeStore(store.conn)
+        #: 分支/worktree 操作（T09 P1-20；全 subprocess 结构化结果）
+        self.worktree = WorktreeManager()
         #: 运行中会话注册表 + 事件扇出（host 侧经 service.hub.fanout 消费）
         self.hub = SessionHub()
         #: 最近一次 send 是否触达预算硬停（供 CLI 决定退出码）
@@ -204,6 +213,98 @@ class SessionService:
     async def latest_session(self, project_id: str) -> SessionRow | None:
         return await self.store.latest_session(project_id)
 
+    # ── 工作根 / git / worktree 会话隔离（T09，P1-09 + P1-20）─────────────────
+
+    async def resolve_work_root(self, session_id: str) -> str:
+        """会话工作根：挂载 worktree 且目录存在 → worktree；否则主工作区。"""
+        row = await self.store.get_session(session_id)
+        if row is not None and row.worktree_path:
+            path = Path(row.worktree_path)
+            if path.is_dir():
+                return str(path)
+            logger.warning("worktree 目录缺失，回退主工作区: %s", row.worktree_path)
+        return self._project_root
+
+    def _ensure_idle(self, session_id: str) -> None:
+        """运行中禁切守卫：分支/worktree/提交操作在会话运行期间拒绝。"""
+        if session_id in self.hub.running_sessions():
+            raise DeltaError("会话正在运行中，禁止切换分支/工作树", code=_SESSION_RUNNING)
+
+    async def _notify(self, session_id: str, text: str) -> None:
+        """系统提示注入：role=user「（系统提示：…）」（禁 system，对齐 TS）。"""
+        await self.store.append_message(
+            session_id, Message(role="user", content=f"（系统提示：{text}）")
+        )
+
+    async def git_status(self, session_id: str) -> dict[str, Any]:
+        """当前工作根的 git 状态摘要（只读，不做守卫）。"""
+        row = await self.store.get_session(session_id)
+        if row is None:
+            raise DeltaError(f"会话不存在: {session_id}", code=_ENGINE_NOT_FOUND)
+        work_root = await self.resolve_work_root(session_id)
+        branch = await current_branch(work_root)
+        dirty = await self.worktree.dirty(work_root)
+        return {
+            "ok": branch.ok,
+            "reason": branch.reason,
+            "workRoot": work_root,
+            "branch": branch.stdout or None,
+            "dirty": dirty,
+            "worktreePath": row.worktree_path,
+            "worktreeBranch": row.worktree_branch,
+        }
+
+    async def list_branches(self, session_id: str) -> GitOutcome:
+        """本地分支清单（stdout 每行一个分支名）。"""
+        work_root = await self.resolve_work_root(session_id)
+        return await self.worktree.list_branches(work_root)
+
+    async def checkout_branch(self, session_id: str, branch: str) -> GitOutcome:
+        """切换分支（运行中禁切；脏工作区拒切；成功后注入系统提示）。"""
+        self._ensure_idle(session_id)
+        work_root = await self.resolve_work_root(session_id)
+        outcome = await self.worktree.checkout(work_root, branch)
+        if outcome.ok:
+            await self._notify(session_id, f"已切换分支到 {branch}（工作根 {work_root}）")
+        return outcome
+
+    async def attach_worktree(self, session_id: str) -> GitOutcome:
+        """为会话创建并挂载隔离 worktree（运行中禁切；幂等）。"""
+        self._ensure_idle(session_id)
+        work_root = await self.resolve_work_root(session_id)
+        outcome = await self.worktree.worktree_add(work_root, session_id)
+        if outcome.ok:
+            path = worktree_path_for(work_root, session_id)
+            branch = suggest_branch_name(session_id)
+            await self.store.set_worktree(session_id, str(path), branch)
+            await self._notify(session_id, f"已挂载隔离 worktree {path}（分支 {branch}）")
+        return outcome
+
+    async def detach_worktree(self, session_id: str) -> GitOutcome:
+        """移除并摘除会话 worktree（运行中禁切；目标树脏时拒绝）。"""
+        self._ensure_idle(session_id)
+        row = await self.store.get_session(session_id)
+        if row is None:
+            raise DeltaError(f"会话不存在: {session_id}", code=_ENGINE_NOT_FOUND)
+        if not row.worktree_path:
+            return GitOutcome(ok=False, reason="会话未挂载 worktree")
+        outcome = await self.worktree.worktree_remove(self._project_root, row.worktree_path)
+        if outcome.ok:
+            await self.store.clear_worktree(session_id)
+            await self._notify(session_id, "已摘除隔离 worktree，工作根回退主工作区")
+        return outcome
+
+    async def run_commit_policy(
+        self,
+        session_id: str,
+        policy: GitCommitPolicy,
+        message: str | None = None,
+    ) -> GitOutcome:
+        """按三档提交策略处理当前工作根变更（运行中禁执行）。"""
+        self._ensure_idle(session_id)
+        work_root = await self.resolve_work_root(session_id)
+        return await evaluate_commit_policy(work_root, policy, session_id, message)
+
     # ── send ──────────────────────────────────────────────────────────────────
 
     def send(self, session_id: str, input: RunInput) -> AsyncIterator[AgentEvent]:
@@ -222,6 +323,9 @@ class SessionService:
         # 引擎自行追加 user 消息（messages = [*history, user]），此处剔除刚落库的一条
         history = (await self.store.list_messages(session_id))[:-1]
 
+        # 会话工作根 = 持久字段（worktree 挂载）每 run 前解析；目录缺失回退主工作区
+        work_root = await self.resolve_work_root(session_id)
+
         tool_ctx_kwargs: dict[str, Any] = {}
         if self._confirm is not None:
             tool_ctx_kwargs["confirm"] = self._confirm
@@ -230,9 +334,10 @@ class SessionService:
         tool_ctx = ToolContext(
             session_id=session_id,
             project_id=row.project_id,
-            project_root=self._project_root,
+            project_root=work_root,
+            changes=self.changes,
             memory=self._memory,
-            skills=SkillState(self._project_root),
+            skills=SkillState(work_root),
             **tool_ctx_kwargs,
         )
         ctx = RunContext(

@@ -16,6 +16,7 @@ from pydantic import ConfigDict, Field
 from delta_agent_shared.errors import DeltaError
 from delta_agent_shared.types import CamelModel, ConfirmRequest, ToolResult
 
+from ..changes.store import FileChangeStore
 from ..memory.store import MemoryStore
 from ..skills.layered import SkillState
 
@@ -77,6 +78,8 @@ class ToolContext(CamelModel):
     memory: MemoryStore | None = None
     #: Skills 会话状态（T08 P1-03；load_skill/unload_skill 消费，None = 未接入）
     skills: SkillState | None = None
+    #: 文件变更存储（T09 P1-09；write_file/edit_file 写前快照消费，None = 未接入直通）
+    changes: FileChangeStore | None = None
     default_timeout_ms: int | None = None
 
 

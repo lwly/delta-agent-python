@@ -198,3 +198,67 @@ class _WriteFileProvider:
 
     def estimate_tokens(self, messages):
         return 0
+
+
+# ── T09 git/worktree 端点：运行中 409、git 失败 200 {ok:false}、404 ────────────
+
+
+async def _make_session(client, host_env: Path) -> str:
+    r = await client.post("/api/sessions", json={"projectRoot": str(host_env)})
+    return r.json()["sessionId"]
+
+
+async def test_git_endpoints_structured_failures(app_ctx, host_env: Path) -> None:
+    """非 git 仓库：git 失败不抛 → 200 {ok:false}。"""
+    _, client = app_ctx
+    sid = await _make_session(client, host_env)
+    r = await client.get(f"/api/sessions/{sid}/git")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is False
+    assert body["worktreePath"] is None
+    r = await client.get(f"/api/sessions/{sid}/branches")
+    assert r.status_code == 200 and r.json()["ok"] is False
+    r = await client.post(f"/api/sessions/{sid}/git", json={"policy": "auto"})
+    assert r.status_code == 200 and r.json()["ok"] is False
+    r = await client.post(f"/api/sessions/{sid}/checkout", json={"branch": "main"})
+    assert r.status_code == 200 and r.json()["ok"] is False
+    r = await client.post(f"/api/sessions/{sid}/worktree", json={"action": "create"})
+    assert r.status_code == 200 and r.json()["ok"] is False
+    r = await client.post(f"/api/sessions/{sid}/git", json={"policy": "off"})
+    assert r.status_code == 200 and r.json()["ok"] is True  # off 不做 git 操作
+
+
+async def test_git_endpoints_running_guard_409(app_ctx, host_env: Path) -> None:
+    """运行中禁切：hub 注册表登记期间 checkout/worktree/git → 409。"""
+    from delta_agent_core.session.service import SessionHandle
+
+    _, client = app_ctx
+    sid = await _make_session(client, host_env)
+    svc = client._transport.app.state.service  # type: ignore[attr-defined]
+    row = await svc.store.get_session(sid)
+    assert row is not None
+    svc.hub.register(SessionHandle(row))
+    try:
+        r = await client.post(f"/api/sessions/{sid}/checkout", json={"branch": "main"})
+        assert r.status_code == 409
+        r = await client.post(f"/api/sessions/{sid}/worktree", json={"action": "create"})
+        assert r.status_code == 409
+        r = await client.post(f"/api/sessions/{sid}/git", json={"policy": "auto"})
+        assert r.status_code == 409
+    finally:
+        svc.hub.unregister(sid)
+
+
+async def test_git_endpoints_404(app_ctx, host_env: Path) -> None:
+    _, client = app_ctx
+    for method, url in (
+        ("GET", "/api/sessions/nope/git"),
+        ("GET", "/api/sessions/nope/branches"),
+    ):
+        r = await client.request(method, url)
+        assert r.status_code == 404
+    r = await client.post("/api/sessions/nope/checkout", json={"branch": "main"})
+    assert r.status_code == 404
+    r = await client.post("/api/sessions/nope/worktree", json={"action": "create"})
+    assert r.status_code == 404

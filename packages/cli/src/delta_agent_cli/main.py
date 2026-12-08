@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import typer
 
-from .commands import chat, mcp, models, replay, resume, run, serve
+from .commands import changes, chat, mcp, models, replay, resume, run, serve
 
 app = typer.Typer(
     name="delta-py",
     help=(
         "delta-agent Python 版 —— AI Coding Agent CLI"
-        "（M4：chat / run / replay / models / mcp / serve）。"
+        "（M4：chat / run / replay / models / mcp / serve / changes / rollback）。"
     ),
     no_args_is_help=True,
 )
@@ -20,6 +20,8 @@ app.command(name="run")(run.run)
 app.command(name="resume")(resume.resume)
 app.command(name="replay")(replay.replay)
 app.command(name="serve")(serve.serve)
+app.command(name="changes")(changes.changes)
+app.command(name="rollback")(changes.rollback)
 app.add_typer(models.app)
 app.add_typer(mcp.app)
 

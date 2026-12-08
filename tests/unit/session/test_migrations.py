@@ -67,3 +67,42 @@ async def test_five_tables_exist(tmp_path: Path) -> None:
         tables = {r[0] for r in await cur.fetchall()}
     assert {"projects", "sessions", "messages", "compactions", "usage"} <= tables
     await conn.close()
+
+
+async def test_v6_file_changes_table(tmp_path: Path) -> None:
+    """v6：file_changes 表 + 索引（T09 P1-09）。"""
+    conn = await open_db(tmp_path / "agent.db")
+    await MigrationRunner().apply_all(conn)
+    async with conn.execute("SELECT name FROM sqlite_master WHERE type='table'") as cur:
+        tables = {r[0] for r in await cur.fetchall()}
+    assert "file_changes" in tables
+    await conn.execute(
+        "INSERT INTO projects (id, name, root_path, created_at)"
+        " VALUES ('p1', 'demo', '/tmp/demo', '2026-01-01')"
+    )
+    await conn.execute(
+        "INSERT INTO sessions (id, project_id, created_at, updated_at)"
+        " VALUES ('s1', 'p1', '2026-01-01', '2026-01-01')"
+    )
+    await conn.execute(
+        "INSERT INTO file_changes (session_id, tool, path, path_abs, before, after, created_at)"
+        " VALUES ('s1', 'write_file', 'a.txt', '/tmp/a.txt', NULL, 'hi', '2026-01-01')"
+    )
+    await conn.commit()
+    async with conn.execute("SELECT rolled_back FROM file_changes") as cur:
+        row = await cur.fetchone()
+    assert row is not None and row[0] == 0
+    await conn.close()
+
+
+async def test_v7_sessions_worktree_columns(tmp_path: Path) -> None:
+    """v7：sessions 增 worktree_path/worktree_branch（T09 P1-20）；重放幂等。"""
+    conn = await open_db(tmp_path / "agent.db")
+    await MigrationRunner().apply_all(conn)
+    async with conn.execute("PRAGMA table_info(sessions)") as cur:
+        cols = {r[1] for r in await cur.fetchall()}
+    assert {"worktree_path", "worktree_branch"} <= cols
+    # sql_fn 口径：列已存在时生成空操作 SQL，重复应用不抛
+    await MigrationRunner().apply_all(conn)
+    assert await MigrationRunner().current_version(conn) == 7
+    await conn.close()

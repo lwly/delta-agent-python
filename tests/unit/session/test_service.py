@@ -104,6 +104,45 @@ async def test_ensure_project_idempotent(service: SessionService, tmp_path: Path
     assert pid1 == pid2
 
 
+async def test_resolve_work_root_fallback(
+    service: SessionService, project_dir: Path
+) -> None:
+    """worktree 挂载生效 / 目录缺失回退主工作区（T09 P1-20）。"""
+    project_id = await service.ensure_project(str(project_dir))
+    handle = await service.open_session(project_id)
+    assert await service.resolve_work_root(handle.session_id) == str(project_dir)
+    missing = project_dir / "no-such-wt"
+    await service.store.set_worktree(handle.session_id, str(missing), "delta-00000000")
+    assert await service.resolve_work_root(handle.session_id) == str(project_dir)
+    # 目录真实存在时使用 worktree 路径
+    wt = project_dir / "wt-exists"
+    wt.mkdir()
+    await service.store.set_worktree(handle.session_id, str(wt), "delta-00000000")
+    assert await service.resolve_work_root(handle.session_id) == str(wt)
+    await service.store.clear_worktree(handle.session_id)
+    assert await service.resolve_work_root(handle.session_id) == str(project_dir)
+
+
+async def test_running_guard_rejects_git_ops(
+    service: SessionService, project_dir: Path
+) -> None:
+    """运行中禁切守卫（T09）：hub 注册表登记期间 checkout/commit 拒绝。"""
+    from delta_agent_shared import DeltaError
+
+    project_id = await service.ensure_project(str(project_dir))
+    handle = await service.open_session(project_id)
+    service.hub.register(handle)
+    try:
+        with pytest.raises(DeltaError, match="运行中"):
+            await service.checkout_branch(handle.session_id, "main")
+        with pytest.raises(DeltaError, match="运行中"):
+            await service.attach_worktree(handle.session_id)
+        with pytest.raises(DeltaError, match="运行中"):
+            await service.run_commit_policy(handle.session_id, "auto")
+    finally:
+        service.hub.unregister(handle.session_id)
+
+
 async def test_error_mode_surfaces_error_event(tmp_path: Path, project_dir: Path) -> None:
     svc = await SessionService.create(
         db_path=tmp_path / "err.db",

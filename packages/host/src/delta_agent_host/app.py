@@ -23,6 +23,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sse_starlette.sse import EventSourceResponse
 
+from delta_agent_core.changes.git_policy import as_commit_policy
 from delta_agent_core.engine.base import RunInput
 from delta_agent_core.server.api import ReadOnlyApi
 from delta_agent_core.session import SessionService
@@ -51,6 +52,19 @@ class ConfirmBody(BaseModel):
     approved: bool
     reason: str | None = None
     args: dict[str, Any] | None = None
+
+
+class GitPolicyBody(BaseModel):
+    policy: str = "suggest"
+    message: str | None = None
+
+
+class CheckoutBody(BaseModel):
+    branch: str
+
+
+class WorktreeBody(BaseModel):
+    action: str = "create"  # create | remove
 
 
 def create_app(
@@ -177,6 +191,72 @@ def create_app(
                 for h in hits
             ]
         }
+
+    # ── git / worktree 会话隔离（T09，P1-09 + P1-20）──────────────────────────
+    # 约定：运行中禁切 → 409；git 操作失败不抛 → 200 {ok: false, reason}
+
+    def _get_service() -> SessionService:
+        service: SessionService = app.state.service
+        return service
+
+    def _ensure_idle_409(session_id: str) -> None:
+        svc = _get_service()
+        if session_id in svc.hub.running_sessions():
+            raise HTTPException(status_code=409, detail="会话正在运行中，禁止切换分支/工作树")
+
+    @app.get("/api/sessions/{session_id}/git")
+    async def session_git_status(session_id: str) -> dict[str, Any]:
+        svc = _get_service()
+        if await svc.store.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        return await svc.git_status(session_id)
+
+    @app.post("/api/sessions/{session_id}/git")
+    async def session_git_policy(session_id: str, body: GitPolicyBody) -> dict[str, Any]:
+        svc = _get_service()
+        if await svc.store.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        _ensure_idle_409(session_id)
+        outcome = await svc.run_commit_policy(
+            session_id, as_commit_policy(body.policy), message=body.message
+        )
+        return {"ok": outcome.ok, "reason": outcome.reason, "suggestion": outcome.suggestion}
+
+    @app.get("/api/sessions/{session_id}/branches")
+    async def session_branches(session_id: str) -> dict[str, Any]:
+        svc = _get_service()
+        if await svc.store.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        outcome = await svc.list_branches(session_id)
+        if not outcome.ok:
+            return {"ok": False, "reason": outcome.reason, "branches": []}
+        return {
+            "ok": True,
+            "branches": [ln for ln in outcome.stdout.splitlines() if ln.strip()],
+        }
+
+    @app.post("/api/sessions/{session_id}/checkout")
+    async def session_checkout(session_id: str, body: CheckoutBody) -> dict[str, Any]:
+        svc = _get_service()
+        if await svc.store.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        _ensure_idle_409(session_id)
+        outcome = await svc.checkout_branch(session_id, body.branch)
+        return {"ok": outcome.ok, "reason": outcome.reason}
+
+    @app.post("/api/sessions/{session_id}/worktree")
+    async def session_worktree(session_id: str, body: WorktreeBody) -> dict[str, Any]:
+        svc = _get_service()
+        if await svc.store.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        _ensure_idle_409(session_id)
+        if body.action == "create":
+            outcome = await svc.attach_worktree(session_id)
+        elif body.action == "remove":
+            outcome = await svc.detach_worktree(session_id)
+        else:
+            raise HTTPException(status_code=400, detail="action 仅支持 create/remove")
+        return {"ok": outcome.ok, "reason": outcome.reason}
 
     return app
 

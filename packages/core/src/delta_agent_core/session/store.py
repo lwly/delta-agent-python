@@ -27,7 +27,8 @@ from .migrations import MigrationRunner
 TrashKind = Literal["project", "session"]
 
 SESSION_COLUMNS = (
-    "id, project_id, title, mode, model, status, created_at, updated_at, deleted_at"
+    "id, project_id, title, mode, model, status, created_at, updated_at, deleted_at, "
+    "worktree_path, worktree_branch"
 )
 
 
@@ -42,7 +43,11 @@ class ProjectRow(BaseModel):
 
 
 class SessionRow(BaseModel):
-    """sessions 表行。"""
+    """sessions 表行。
+
+    ``worktree_path``/``worktree_branch`` 为会话隔离挂载（T09 P1-20；None =
+    未挂载，工作根为主工作区）。
+    """
 
     id: str
     project_id: str
@@ -53,6 +58,8 @@ class SessionRow(BaseModel):
     created_at: str
     updated_at: str
     deleted_at: str | None = None
+    worktree_path: str | None = None
+    worktree_branch: str | None = None
 
 
 def _now() -> str:
@@ -70,6 +77,8 @@ def _row_to_session(row: aiosqlite.Row) -> SessionRow:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         deleted_at=row["deleted_at"],
+        worktree_path=row["worktree_path"] if "worktree_path" in row.keys() else None,
+        worktree_branch=row["worktree_branch"] if "worktree_branch" in row.keys() else None,
     )
 
 
@@ -221,6 +230,26 @@ class SessionStore:
         params.append(session_id)
         await self.conn.execute(
             f"UPDATE sessions SET {', '.join(sets)} WHERE id = ?", tuple(params)
+        )
+        await self.conn.commit()
+
+    # ── worktree 会话隔离（T09，P1-20）────────────────────────────────────────
+
+    async def set_worktree(self, session_id: str, path: str, branch: str) -> None:
+        """挂载会话隔离 worktree（工作根持久字段）。"""
+        await self.conn.execute(
+            "UPDATE sessions SET worktree_path = ?, worktree_branch = ?, updated_at = ? "
+            "WHERE id = ?",
+            (path, branch, _now(), session_id),
+        )
+        await self.conn.commit()
+
+    async def clear_worktree(self, session_id: str) -> None:
+        """摘除 worktree 挂载（回退主工作区）。"""
+        await self.conn.execute(
+            "UPDATE sessions SET worktree_path = NULL, worktree_branch = NULL, "
+            "updated_at = ? WHERE id = ?",
+            (_now(), session_id),
         )
         await self.conn.commit()
 

@@ -11,6 +11,7 @@ SQL 全部幂等（CREATE TABLE IF NOT EXISTS），「空库」与「历史库�
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 import aiosqlite
@@ -145,6 +146,40 @@ SELECT 0;
 """
 
 
+# v6：文件变更快照表（T09，P1-09）。before/after 为文件全文（None = 写前不存在 /
+# 写后删除场景由 before=None 表达）；path_abs 为快照时工作根解析出的绝对路径辅助
+# 字段（F-37 要求，回滚/切分支联动基准）。rolled_back 由 rollback_to 逐条标记。
+MIGRATION_V6_FILE_CHANGES = """
+CREATE TABLE IF NOT EXISTS file_changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES sessions(id),
+  tool TEXT NOT NULL,
+  path TEXT NOT NULL,
+  path_abs TEXT NOT NULL,
+  before TEXT,
+  after TEXT,
+  created_at TEXT NOT NULL,
+  rolled_back INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_file_changes_session ON file_changes(session_id, id);
+"""
+
+
+# v7：sessions 增 worktree_path/worktree_branch 列（T09，P1-20 会话隔离）。
+# ALTER TABLE 无 IF NOT EXISTS，按 pragma table_info 缺列才生成（幂等口径不变）。
+_SESSIONS_WORKTREE_COLUMNS: tuple[str, ...] = ("worktree_path", "worktree_branch")
+
+
+async def _v7_sessions_worktree_sql(conn: aiosqlite.Connection) -> str:
+    async with conn.execute("PRAGMA table_info(sessions)") as cur:
+        rows = await cur.fetchall()
+    existing = {str(r[1]) for r in rows}
+    missing = [c for c in _SESSIONS_WORKTREE_COLUMNS if c not in existing]
+    if not missing:
+        return "SELECT 0;"
+    return ";\n".join(f"ALTER TABLE sessions ADD COLUMN {c} TEXT" for c in missing) + ";"
+
+
 def _fts5_supported() -> bool:
     try:
         import sqlite3
@@ -159,13 +194,18 @@ def _fts5_supported() -> bool:
         return False
 
 
+#: 迁移 SQL 提供器：需要按当前库内省生成 SQL 时使用（如缺列才 ALTER）
+SqlProvider = Callable[[aiosqlite.Connection], Awaitable[str]]
+
+
 @dataclass(frozen=True)
 class Migration:
     """单条迁移：``version`` 即应用后的 user_version 值，SQL 必须幂等。"""
 
     version: int
     name: str
-    sql: str
+    sql: str = ""
+    sql_fn: SqlProvider | None = None
 
 
 MIGRATIONS: list[Migration] = [
@@ -180,6 +220,8 @@ MIGRATIONS: list[Migration] = [
         name="messages-fts",
         sql=MIGRATION_V5_MESSAGES_FTS if _fts5_supported() else MIGRATION_V5_NO_FTS,
     ),
+    Migration(version=6, name="file-changes-table", sql=MIGRATION_V6_FILE_CHANGES),
+    Migration(version=7, name="sessions-worktree-columns", sql_fn=_v7_sessions_worktree_sql),
 ]
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
@@ -221,9 +263,10 @@ class MigrationRunner:
                 continue
             # executescript 会先提交挂起事务，故把 BEGIN/COMMIT 写进脚本内
             # 保证「DDL + user_version」原子生效；失败时回滚由 except 收口
+            sql = m.sql if m.sql_fn is None else await m.sql_fn(conn)
             try:
                 await conn.executescript(
-                    f"BEGIN;\n{m.sql}\nPRAGMA user_version = {m.version};\nCOMMIT;"
+                    f"BEGIN;\n{sql}\nPRAGMA user_version = {m.version};\nCOMMIT;"
                 )
             except aiosqlite.Error as exc:
                 await conn.rollback()

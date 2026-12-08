@@ -149,7 +149,7 @@ async def test_glob_search_no_match(ctx: ToolContext, registry: ToolRegistry) ->
 
 async def test_schemas_json_serializable(registry: ToolRegistry) -> None:
     specs = registry.definitions()
-    assert len(specs) == 16
+    assert len(specs) == 17  # T11 补 task（第 17 个内置工具）
     for spec in specs:
         json.dumps(spec.parameters)
         json.dumps(spec.model_dump(by_alias=True))

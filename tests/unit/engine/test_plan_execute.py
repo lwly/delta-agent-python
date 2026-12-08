@@ -239,5 +239,5 @@ async def test_prompt_static_cache_effective_in_plan_mode(
         PromptContext(mode="plan_execute", cwd=".", tool_specs=registry.definitions())
     )
     static_count = sum(1 for s in result.sections if s.static)
-    assert static_count == 4
+    assert static_count == 5
     assert result.cache_hits == static_count

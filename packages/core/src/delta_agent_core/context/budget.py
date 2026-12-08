@@ -64,6 +64,24 @@ class BudgetManager:
         self.used_output_tokens += delta.output_tokens
         self.used_cost += delta.cost
 
+    def try_reserve(self, tokens: int) -> bool:
+        """预留 token 配额（T11 P1-10 子代理 60k 口径，对齐 TS F-31 reserveTokens）。
+
+        剩余预算不足以覆盖预留量时返回 False（不改动计数）；成功则临时计入
+        used_input_tokens 占住额度，调用方运行结束必须 ``release()`` 归还并按
+        实际用量 ``record()``。
+        """
+        if tokens <= 0:
+            return True
+        if self.used_tokens + tokens > self.token_budget:
+            return False
+        self.used_input_tokens += tokens
+        return True
+
+    def release(self, tokens: int) -> None:
+        """释放预留（与 try_reserve 成对使用；防御性下限归零）。"""
+        self.used_input_tokens = max(0, self.used_input_tokens - tokens)
+
     def check(self, ctx: RunContext) -> GuardResult:
         """轮前检查（``ctx`` 预留：按会话维度区分预算，M1 单会话内直接判定）。"""
         token_pct = self.used_tokens / self.token_budget if self.token_budget else 0.0

@@ -23,7 +23,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from delta_agent_shared import (
     AgentEvent,
@@ -41,6 +41,8 @@ from ..context.compressor import ContextCompressor
 from ..engine.base import RunInput
 from ..engine.hub import EngineHub
 from ..engine.react import ReactEngine
+from ..engine.subagent import SubagentRunner
+from ..experts.store import ExpertStore
 from ..git.run import GitOutcome, current_branch, suggest_branch_name
 from ..git.worktree import WorktreeManager, worktree_path_for
 from ..llm.provider import LLMProvider
@@ -57,6 +59,9 @@ from ..tools.registry import ToolRegistry
 from .background import BackgroundTaskManager, get_background_manager
 from .store import SessionRow, SessionStore
 from .tasks import PlanTaskStore
+
+if TYPE_CHECKING:
+    from ..experts.parser import ExpertPackage
 
 _ENGINE_NOT_FOUND = "session_not_found"
 _SESSION_RUNNING = "session_running"
@@ -100,6 +105,7 @@ class SessionService:
         max_turns: int = 50,
         token_budget: int = 200_000,
         cost_budget: float = 5.0,
+        expert: str | None = None,
     ) -> None:
         self.store = store
         self.provider = provider
@@ -114,7 +120,11 @@ class SessionService:
         self._max_turns = max_turns
         self._token_budget = token_budget
         self._cost_budget = cost_budget
+        #: 新会话绑定的专家包名（T11 P1-17；None = 不绑定，切换专家=新建会话）
+        self._expert_name = expert
         self._hubs: dict[str, EngineHub] = {}
+        #: 会话级子代理运行器（T11 P1-10；task 工具经 ToolContext.subagent 消费）
+        self._subagents: dict[str, SubagentRunner] = {}
         #: 三层记忆存储（memories 表，与 sessions 同库同连接；T08 P1-02）
         self._memory: MemoryStore | None = None
         #: 文件变更存储（file_changes 表，T09 P1-09；write/edit 工具写前快照）
@@ -199,14 +209,30 @@ class SessionService:
     async def open_session(
         self, project_id: str, session_id: str | None = None
     ) -> SessionHandle:
-        """取已有会话（校验存活）或新建会话行。"""
+        """取已有会话（校验存活）或新建会话行。
+
+        新建时按 ``expert`` 构造参数绑定专家（T11 P1-17）：team 型专家强制
+        react 模式；包缺失/损坏按无专家降级（不中断建会话）。
+        """
         if session_id is not None:
             row = await self.store.get_session(session_id)
             if row is None or row.project_id != project_id:
                 raise DeltaError(f"会话不存在或不属于该项目: {session_id}", code=_ENGINE_NOT_FOUND)
             return SessionHandle(row)
+        mode = self._session_mode
+        expert: str | None = None
+        expert_type: str | None = None
+        if self._expert_name:
+            pkg = ExpertStore(self._project_root).get(self._expert_name)
+            if pkg is not None:
+                expert = pkg.name
+                expert_type = pkg.expert_type or None
+                if expert_type == "team":
+                    mode = "react"
+            else:
+                logger.warning("expert 包不存在，按无专家建会话: %s", self._expert_name)
         row = await self.store.create_session(
-            project_id, model=self._model, mode=self._session_mode
+            project_id, model=self._model, mode=mode, expert=expert, expert_type=expert_type
         )
         return SessionHandle(row)
 
@@ -336,6 +362,19 @@ class SessionService:
         # 会话工作根 = 持久字段（worktree 挂载）每 run 前解析；目录缺失回退主工作区
         work_root = await self.resolve_work_root(session_id)
 
+        # 引擎/子代理运行器按会话惰性构建（先于 tool_ctx：runner/expert 注入）
+        hub = await self._hub_for(row)
+
+        # 专家绑定（T11 P1-17）：send 期按名重查 expert 包——包已删/损坏降级
+        # 无专家；agent 型取入口成员提示词，team 型取 lead 提示词 + 成员清单
+        expert_pkg = ExpertStore(self._project_root).get(row.expert) if row.expert else None
+        expert_text: str | None = None
+        expert_team: ExpertPackage | None = None
+        if expert_pkg is not None and expert_pkg.entry is not None:
+            expert_text = expert_pkg.entry.prompt
+            if expert_pkg.expert_type == "team":
+                expert_team = expert_pkg
+
         tool_ctx_kwargs: dict[str, Any] = {}
         if self._confirm is not None:
             tool_ctx_kwargs["confirm"] = self._confirm
@@ -349,8 +388,14 @@ class SessionService:
             memory=self._memory,
             skills=SkillState(work_root),
             background=self.background,
+            subagent=self._subagents.get(session_id),
+            expert=expert_text,
+            expert_team=expert_team,
             **tool_ctx_kwargs,
         )
+        if expert_pkg is not None and tool_ctx.skills is not None:
+            # 预置技能：expert 包 skills 字段按名装载（正文 4k 截断，未知名跳过）
+            tool_ctx.skills.preload(expert_pkg.skills)
         self._aborts[session_id] = tool_ctx.abort
         ctx = RunContext(
             session_id=session_id,
@@ -359,7 +404,6 @@ class SessionService:
             max_turns=self._max_turns,
         )
 
-        hub = await self._hub_for(row)
         events = hub.dispatch(
             ctx.mode, RunInput(text=input.text, history=history, tool_ctx=tool_ctx), ctx
         )
@@ -437,7 +481,11 @@ class SessionService:
         return canceled
 
     async def _hub_for(self, row: SessionRow) -> EngineHub:
-        """按会话惰性构建三模式引擎（会话级预算 N13；plan/multi 共享 PlanTaskStore）。"""
+        """按会话惰性构建三模式引擎（会话级预算 N13；plan/multi 共享 PlanTaskStore）。
+
+        预算实例按会话只建一个、三模式引擎与子代理运行器共享（T11：task 委派
+        的用量回写必须落在同一会话预算口径上）。
+        """
         hub = self._hubs.get(row.id)
         if hub is None:
             registry = self._registry
@@ -448,6 +496,9 @@ class SessionService:
             if self._mcp_manager is not None:
                 await self._mcp_manager.register_all_into(registry)
             tasks = PlanTaskStore(self.store.conn)
+            budget = BudgetManager(
+                token_budget=self._token_budget, cost_budget=self._cost_budget
+            )
             # Plan/Multi-Agent 引擎在此惰性导入：engine 包 __init__ → multi_agent →
             # session 包 → service 的模块级导入会成环（tasks 表存储被引擎引用）
             from ..engine.multi_agent import MultiAgentEngine
@@ -460,9 +511,7 @@ class SessionService:
                     provider=self.provider,
                     registry=registry,
                     assembler=PromptAssembler(),
-                    budget=BudgetManager(
-                        token_budget=self._token_budget, cost_budget=self._cost_budget
-                    ),
+                    budget=budget,
                     compressor=ContextCompressor(),
                     max_turns=self._max_turns,
                     model=self._model,
@@ -475,9 +524,7 @@ class SessionService:
                     provider=self.provider,
                     registry=registry,
                     assembler=PromptAssembler(),
-                    budget=BudgetManager(
-                        token_budget=self._token_budget, cost_budget=self._cost_budget
-                    ),
+                    budget=budget,
                     compressor=ContextCompressor(),
                     tasks=tasks,
                     max_turns=self._max_turns,
@@ -490,14 +537,20 @@ class SessionService:
                     provider=self.provider,
                     registry=registry,
                     assembler=PromptAssembler(),
-                    budget=BudgetManager(
-                        token_budget=self._token_budget, cost_budget=self._cost_budget
-                    ),
+                    budget=budget,
                     compressor=ContextCompressor(),
                     tasks=tasks,
                     max_turns=self._max_turns,
                     model=self._model,
                 ),
+            )
+            self._subagents[row.id] = SubagentRunner(
+                provider=self.provider,
+                registry=registry,
+                budget=budget,
+                policy=self._policy,
+                model=self._model,
+                max_turns=self._max_turns,
             )
             self._hubs[row.id] = hub
         return hub

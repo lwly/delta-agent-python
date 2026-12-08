@@ -58,6 +58,9 @@ def run(
     mode: Annotated[
         str, typer.Option("--mode", help="执行模式：react / plan-execute / multi-agent")
     ] = "react",
+    expert: Annotated[
+        str | None, typer.Option("--expert", help="绑定专家包名（见 delta-py expert list）")
+    ] = None,
 ) -> None:
     """headless 单发执行任务（--json 默认开启，退出码 0–5）。"""
     try:
@@ -74,6 +77,7 @@ def run(
         max_turns=max_turns,
         project_root=os.getcwd(),
         mode=mode_value,
+        expert=expert,
     )
     exit_code = asyncio.run(_run(task, json_output, opts))
     if exit_code != EXIT_OK:

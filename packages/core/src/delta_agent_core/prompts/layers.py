@@ -1,9 +1,10 @@
-"""SystemPrompt 七层定义（L1–L7，对齐 TS src/prompt/）。
+"""SystemPrompt 八层定义（L1–L8，对齐 TS src/prompt/）。
 
 本模块的「层」指的是 SystemPrompt 的有序构成段（Identity/Environment/Project/
-Tools/Skills/Memory/Session），不是 EngineMode 模式段（见 ``engine/mode_prompt.py``,
-模式段由 Assembler 追加在七层之后）。M1：Skills/Memory 为占位段；
-``static=True`` 的层参与 Assembler 的 hash 缓存（内容稳定可复用）。
+Tools/Expert/Skills/Memory/Session），不是 EngineMode 模式段（见
+``engine/mode_prompt.py``，模式段由 Assembler 追加在八层之后）。Expert 层为
+T11 新增（专家系统提示词，未绑定时空段跳过）；``static=True`` 的层参与
+Assembler 的 hash 缓存（内容稳定可复用）。
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ from delta_agent_shared.types import CamelModel
 from ..tools.base import TodoItem
 
 LayerId = Literal[
-    "identity", "environment", "project", "tools", "skills", "memory", "session"
+    "identity", "environment", "project", "tools", "expert", "skills", "memory", "session"
 ]
 
 LAYER_ORDER: tuple[LayerId, ...] = (
@@ -24,6 +25,7 @@ LAYER_ORDER: tuple[LayerId, ...] = (
     "environment",
     "project",
     "tools",
+    "expert",
     "skills",
     "memory",
     "session",
@@ -34,10 +36,14 @@ LAYER_HEADERS: dict[LayerId, str] = {
     "environment": "L2 Environment",
     "project": "L3 Project",
     "tools": "L4 Tools",
-    "skills": "L5 Skills",
-    "memory": "L6 Memory",
-    "session": "L7 Session",
+    "expert": "L5 Expert",
+    "skills": "L6 Skills",
+    "memory": "L7 Memory",
+    "session": "L8 Session",
 }
+
+#: 专家层正文截断长度（T11：expert 包 agents/*.md 正文 6000 字截断）
+EXPERT_TEXT_LIMIT = 6_000
 
 
 class PromptContext(CamelModel):
@@ -56,6 +62,9 @@ class PromptContext(CamelModel):
     #: L5 Skills：可用清单（第一阶段）与已加载全文（第二阶段），T08 P1-03
     skill_listings: list[str] = []
     loaded_skills: list[str] = []
+    #: L5 Expert：绑定专家的系统提示词与团队成员清单（T11 P1-17，空 = 未绑定）
+    expert_text: str = ""
+    expert_roster: list[str] = []
     #: L6 Memory：召回注入条目，T08 P1-02
     memory_entries: list[str] = []
 
@@ -131,8 +140,33 @@ class ToolsLayer(PromptLayer):
         return PromptSection(layer="tools", text="可用工具：\n" + "\n".join(lines), static=True)
 
 
+class ExpertLayer(PromptLayer):
+    """L5 Expert 层（T11 P1-17）：绑定专家的系统提示词（正文 6000 字截断）+
+    团队成员可委派清单；会话内稳定（会话创建时绑定，切换专家=新建会话），
+    静态段参与缓存。**未绑定时产出空段**——七层组装按 ``text.strip()`` 跳过
+    空段，无专家会话的提示词前缀与引入专家层之前完全一致（不受影响）。"""
+
+    layer = "expert"
+
+    def build(self, ctx: PromptContext) -> PromptSection:
+        parts: list[str] = []
+        if ctx.expert_text:
+            text = ctx.expert_text.strip()
+            if len(text) > EXPERT_TEXT_LIMIT:
+                text = text[:EXPERT_TEXT_LIMIT] + "\n（正文超长，已截断至 6000 字）"
+            parts.append(text)
+        if ctx.expert_roster:
+            parts.append(
+                "可委派团队成员（task 工具 agent 参数指名）：\n"
+                + "\n".join(f"- {line}" for line in ctx.expert_roster)
+            )
+        if not parts:
+            return PromptSection(layer="expert", text="", static=True)
+        return PromptSection(layer="expert", text="\n\n".join(parts), static=True)
+
+
 class SkillsLayer(PromptLayer):
-    """L5 Skills 层（T08 P1-03）：两阶段按需加载——第一阶段只列清单，
+    """L6 Skills 层（T08 P1-03）：两阶段按需加载——第一阶段只列清单，
     第二阶段注入 ``load_skill`` 已加载的全文；无 Skill 时保持占位文案。"""
 
     layer = "skills"
@@ -156,7 +190,7 @@ class SkillsLayer(PromptLayer):
 
 
 class MemoryLayer(PromptLayer):
-    """L6 Memory 层（T08 P1-02）：召回注入（top-N）；无注入时保持占位文案。"""
+    """L7 Memory 层（T08 P1-02）：召回注入（top-N）；无注入时保持占位文案。"""
 
     layer = "memory"
 
@@ -170,7 +204,7 @@ class MemoryLayer(PromptLayer):
 
 
 class SessionLayer(PromptLayer):
-    """L7 会话层：滚动摘要/待办（每轮变化，不缓存）。"""
+    """L8 会话层：滚动摘要/待办（每轮变化，不缓存）。"""
 
     layer = "session"
 
@@ -186,12 +220,13 @@ class SessionLayer(PromptLayer):
 
 
 def default_layers() -> list[PromptLayer]:
-    """按 L1–L7 固定顺序返回七层实例（顺序稳定，测试断言依据）。"""
+    """按 L1–L8 固定顺序返回八层实例（顺序稳定，测试断言依据）。"""
     return [
         IdentityLayer(),
         EnvironmentLayer(),
         ProjectLayer(),
         ToolsLayer(),
+        ExpertLayer(),
         SkillsLayer(),
         MemoryLayer(),
         SessionLayer(),

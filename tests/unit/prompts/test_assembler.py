@@ -19,7 +19,7 @@ def test_layer_order_stable() -> None:
     assert [s.layer for s in result.sections] == list(LAYER_ORDER)
     assert result.cache_hits == 0
     text = result.text
-    assert text.index("## L1 Identity") < text.index("## L7 Session")
+    assert text.index("## L1 Identity") < text.index("## L8 Session")
 
 
 def test_static_cache_hit_on_second_assemble() -> None:
@@ -29,7 +29,7 @@ def test_static_cache_hit_on_second_assemble() -> None:
     second = assembler.assemble(make_ctx())
     # 静态层（identity/tools/skills/memory）二次组装全部命中
     static_count = sum(1 for s in second.sections if s.static)
-    assert static_count == 4
+    assert static_count == 5
     assert second.cache_hits == static_count
     assert second.text == first.text
 
@@ -58,5 +58,5 @@ def test_mode_segment_appended_after_layers() -> None:
     assembler = PromptAssembler()
     result = assembler.assemble(make_ctx())
     assert "## Execution Mode" in result.text
-    assert result.text.index("## L7 Session") < result.text.index("## Execution Mode")
+    assert result.text.index("## L8 Session") < result.text.index("## Execution Mode")
     assert "ReAct" in result.text

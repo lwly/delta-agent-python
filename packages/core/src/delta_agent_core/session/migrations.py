@@ -266,6 +266,21 @@ async def _v9_usage_model_sql(conn: aiosqlite.Connection) -> str:
     return ";\n".join(stmts) + ";"
 
 
+# v10：sessions 增 expert/expert_type 列（T11，P1-17 专家绑定）。绑定随会话
+# 持久（切换专家=新建会话）；包已删时 send 期按名重查降级为无专家。
+_SESSIONS_EXPERT_COLUMNS: tuple[str, ...] = ("expert", "expert_type")
+
+
+async def _v10_sessions_expert_sql(conn: aiosqlite.Connection) -> str:
+    async with conn.execute("PRAGMA table_info(sessions)") as cur:
+        rows = await cur.fetchall()
+    existing = {str(r[1]) for r in rows}
+    missing = [c for c in _SESSIONS_EXPERT_COLUMNS if c not in existing]
+    if not missing:
+        return "SELECT 0;"
+    return ";\n".join(f"ALTER TABLE sessions ADD COLUMN {c} TEXT" for c in missing) + ";"
+
+
 def _fts5_supported() -> bool:
     try:
         import sqlite3
@@ -310,6 +325,7 @@ MIGRATIONS: list[Migration] = [
     Migration(version=7, name="sessions-worktree-columns", sql_fn=_v7_sessions_worktree_sql),
     Migration(version=8, name="worker-delegation-tables", sql_fn=_v8_delegation_columns_sql),
     Migration(version=9, name="usage-model-columns", sql_fn=_v9_usage_model_sql),
+    Migration(version=10, name="sessions-expert-columns", sql_fn=_v10_sessions_expert_sql),
 ]
 
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version

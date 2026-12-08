@@ -67,11 +67,32 @@ class SkillState:
         return skill.body
 
     def loaded_texts(self) -> list[str]:
-        """已加载 Skill 的注入文本（L5 层第二阶段内容）。"""
+        """已加载 Skill 的注入文本（L6 层第二阶段内容）。"""
         return [f"{s.name}:\n{s.body}" for _, s in sorted(self._loaded.items())]
 
     def loaded_names(self) -> list[str]:
         return sorted(self._loaded)
+
+    def preload(self, names: list[str], *, body_limit: int = 4000) -> list[str]:
+        """预置技能装载（T11 P1-17 expert 包 skills 字段）：按名加载全文并
+        注入已加载集合（正文超限时截断）。未知名跳过；返回实际装载的名字。"""
+        loaded: list[str] = []
+        for name in names:
+            skill = self._skills.get(name)
+            if skill is None:
+                continue
+            body = skill.body
+            if len(body) > body_limit:
+                body = body[:body_limit]
+            self._loaded[name] = SkillDef(
+                name=skill.name,
+                description=skill.description,
+                body=body,
+                path=skill.path,
+                source=skill.source,
+            )
+            loaded.append(name)
+        return loaded
 
 
 __all__ = ["SkillState"]

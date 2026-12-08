@@ -47,6 +47,9 @@ TOOL_CAPABILITY: dict[str, Capability] = {
     "task_output": "read",
     "dispatch_task": "read",
     "task_status": "read",
+    # T11 批次：task 工具本身只做委派入口校验（实际执行隔离在
+    # SubagentRunner：RestrictedRegistry 只读白名单 + plan 网关双保险）
+    "task": "read",
 }
 
 

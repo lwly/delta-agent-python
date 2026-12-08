@@ -28,7 +28,7 @@ TrashKind = Literal["project", "session"]
 
 SESSION_COLUMNS = (
     "id, project_id, title, mode, model, kind, status, created_at, updated_at, deleted_at, "
-    "worktree_path, worktree_branch"
+    "worktree_path, worktree_branch, expert, expert_type"
 )
 
 
@@ -47,7 +47,8 @@ class SessionRow(BaseModel):
 
     ``worktree_path``/``worktree_branch`` 为会话隔离挂载（T09 P1-20；None =
     未挂载，工作根为主工作区）。``kind`` 为会话种类（T10：'router' = 委派
-    Router 会话；v8 前的历史行缺列回退 'interactive'）。
+    Router 会话；v8 前的历史行缺列回退 'interactive'）。``expert``/``expert_type``
+    为会话绑定的专家包（T11 P1-17；None = 未绑定，切换专家=新建会话）。
     """
 
     id: str
@@ -62,6 +63,8 @@ class SessionRow(BaseModel):
     deleted_at: str | None = None
     worktree_path: str | None = None
     worktree_branch: str | None = None
+    expert: str | None = None
+    expert_type: str | None = None
 
 
 def _now() -> str:
@@ -83,6 +86,8 @@ def _row_to_session(row: aiosqlite.Row) -> SessionRow:
         deleted_at=row["deleted_at"],
         worktree_path=row["worktree_path"] if "worktree_path" in keys else None,
         worktree_branch=row["worktree_branch"] if "worktree_branch" in keys else None,
+        expert=row["expert"] if "expert" in keys else None,
+        expert_type=row["expert_type"] if "expert_type" in keys else None,
     )
 
 
@@ -177,13 +182,15 @@ class SessionStore:
         mode: str = "react",
         model: str = "",
         kind: str = "interactive",
+        expert: str | None = None,
+        expert_type: str | None = None,
     ) -> SessionRow:
         session_id = str(uuid.uuid4())
         now = _now()
         await self.conn.execute(
-            "INSERT INTO sessions (id, project_id, title, mode, model, kind, status, created_at, updated_at)"  # noqa: E501
-            " VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)",
-            (session_id, project_id, title, mode, model, kind, now, now),
+            "INSERT INTO sessions (id, project_id, title, mode, model, kind, expert, expert_type, status, created_at, updated_at)"  # noqa: E501
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+            (session_id, project_id, title, mode, model, kind, expert, expert_type, now, now),
         )
         await self.conn.commit()
         row = await fetch_one(

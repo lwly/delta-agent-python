@@ -881,6 +881,16 @@ class SessionHub:
 
 **设计文档章节引用**：TS PRD.md L147、docs/prd-f39-experts.md、docs/design-f39-experts.md、本文档 §1.4。
 
+#### T11 实施备注（2026-12-08）
+
+- task 为第 **17** 个内置工具（T10 的 task_output 已占第 16 位，原文「第 16 个」按 T10 实况修正）。
+- `ASSEMBLER_VERSION=2` 落 `prompts/assembler.py`，参与静态缓存键散列（`v{n}:layer:text`）；Expert 层未绑定时产出空段，七层组装按空文本跳过——无专家会话提示词与 v1 完全一致。
+- `RestrictedRegistry`（tools/registry.py）增加 `read_only` 开关：基础子代理 `read_only=True`（剔除非 read 能力 + plan 网关双保险）；团队成员委派 `read_only=False`（成员白名单可含写工具，网关继承父档位与确认通道；plan 档父会话下成员只读降级）。「只减不增」始终相对父注册表求交。
+- expert 包 `skills` 字段语义落地为「预置技能」：按名装载进会话 SkillState 已加载集合（全文注入 L6，正文 4k 截断，未知名跳过）；>3 个在解析期报错截断。
+- 会话预算实例收紧为「每会话一个」：三模式引擎与 SubagentRunner 共享同一 BudgetManager（task 委派用量回写与父会话费用同口径）。子代理 60k 配额经 `BudgetManager.try_reserve/release` 预留-释放。
+- 深度上限双防线：子 ToolContext 不复制 `expert_team`（成员结构不可达）+ 基础白名单不含 task；`subagent_depth` 计数在工具与运行器两侧校验。
+- 团队成员单轮委派 ≤8：计数挂在 ToolContext（一次 send 生命周期）的 `team_delegations`。
+
 ---
 
 ### T12（M4-Py 后续，细化）执行防线：Hook 系统 + 容器级沙箱（P1-11 + P1-07）

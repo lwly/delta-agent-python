@@ -141,23 +141,23 @@ async def test_v9_usage_model_columns_and_index(tmp_path: Path) -> None:
 
 
 async def test_v8_v9_historical_db_backfill(tmp_path: Path) -> None:
-    """历史库回填：user_version=7 的库（无 kind/checkpoint_id 列）升到 v9 不丢数据。"""
+    """历史库回填：user_version=7 的库（无 kind/checkpoint_id 列）升到最新不丢数据。"""
     conn = await open_db(tmp_path / "agent.db")
     runner = MigrationRunner()
     # 先完整建库，再手动抹掉 v8/v9 的痕迹模拟历史库：降 user_version 并删列不可行
     # （SQLite 不支持 DROP COLUMN 的老版本），改为直接断言「从 v7 升级」语义：
-    # 把 user_version 拨回 7，v8/v9 的幂等 DDL 重放成功
+    # 把 user_version 拨回 7，v8–v10 的幂等 DDL 重放成功
     await runner.apply_all(conn)
     await conn.execute("PRAGMA user_version = 7")
     await conn.commit()
     result = await runner.apply_all(conn)
-    assert result.applied == [8, 9]
-    assert await runner.current_version(conn) == 9
+    assert result.applied == [8, 9, 10]
+    assert await runner.current_version(conn) == LATEST_SCHEMA_VERSION
     await conn.close()
 
 
 async def test_reopen_v9_idempotent(tmp_path: Path) -> None:
-    """重复打开：v9 库重放零迁移。"""
+    """重复打开：最新版本库重放零迁移。"""
     path = tmp_path / "agent.db"
     conn = await open_db(path)
     await MigrationRunner().apply_all(conn)
@@ -167,3 +167,21 @@ async def test_reopen_v9_idempotent(tmp_path: Path) -> None:
     assert result.applied == []
     assert result.to_version == LATEST_SCHEMA_VERSION
     await conn2.close()
+
+
+async def test_v10_sessions_expert_columns(tmp_path: Path) -> None:
+    """v10：sessions 增 expert/expert_type 列（T11 P1-17）；重放幂等。"""
+    conn = await open_db(tmp_path / "agent.db")
+    await MigrationRunner().apply_all(conn)
+    async with conn.execute("PRAGMA table_info(sessions)") as cur:
+        cols = {r[1] for r in await cur.fetchall()}
+    assert {"expert", "expert_type"} <= cols
+    # 绑定行可写可读（store 层映射在 test_store 覆盖）
+    await conn.execute(
+        "UPDATE sessions SET expert = 'review', expert_type = 'agent'"
+    )
+    await conn.commit()
+    # sql_fn 口径：列已存在时生成空操作 SQL，重复应用不抛
+    await MigrationRunner().apply_all(conn)
+    assert await MigrationRunner().current_version(conn) == LATEST_SCHEMA_VERSION
+    await conn.close()

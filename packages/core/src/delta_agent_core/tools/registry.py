@@ -14,13 +14,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 from delta_agent_shared.errors import DeltaError
 from delta_agent_shared.types import ConfirmRequest, ToolCall, ToolResult, ToolSpec
 
 from .base import AgentTool, ToolContext
-from .permissions import PermissionGateway
+from .permissions import TOOL_CAPABILITY, PermissionGateway, PermissionPolicy
 
 if TYPE_CHECKING:
     from ..mcp.config import McpServerConfig
@@ -219,3 +220,45 @@ class ToolRegistry:
         except json.JSONDecodeError:
             return None
         return value if isinstance(value, dict) else None
+
+
+class RestrictedRegistry(ToolRegistry):
+    """白名单收窄注册表（T11，P1-10 子代理工具隔离）。
+
+    只保留父注册表中白名单命中的工具（**只减不增**——父表未登记的名字一律
+    剔除）。``read_only=True``（缺省，基础子代理）额外剔除非 read 能力工具，
+    并配 plan 只读网关构成「工具隔离 + 权限档」双保险；团队成员委派传
+    ``read_only=False``（成员按包内 tools 白名单可含写工具，确认通道继承
+    父会话），白名单仍只与父注册表求交。
+    """
+
+    def __init__(
+        self,
+        parent: ToolRegistry,
+        allowed: Iterable[str],
+        *,
+        read_only: bool = True,
+        gateway: PermissionGateway | None = None,
+    ) -> None:
+        super().__init__(
+            gateway=gateway or PermissionGateway(PermissionPolicy(mode="plan"))
+        )
+        self._parent = parent
+        for name in dict.fromkeys(allowed):
+            if read_only and TOOL_CAPABILITY.get(name, "exec") != "read":
+                continue
+            tool = parent.get(name)
+            if tool is not None:
+                self._tools[name] = tool
+
+    def register(self, tool: AgentTool) -> None:
+        raise DeltaError(
+            "RestrictedRegistry 不允许新增工具（白名单只减不增）",
+            code="restricted_registry",
+        )
+
+    async def attach_mcp(self, manager: McpManager, server_id: str, cfg: McpServerConfig) -> bool:
+        raise DeltaError(
+            "RestrictedRegistry 不允许挂载 MCP（白名单只减不增）",
+            code="restricted_registry",
+        )

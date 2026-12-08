@@ -226,6 +226,13 @@ class ReactEngine(AgentEngine):
         memory_entries: list[str] | None = None,
     ) -> PromptContext:
         skills = tool_ctx.skills
+        team = tool_ctx.expert_team
+        roster: list[str] = []
+        if team is not None:
+            for member in team.members.values():
+                label = member.display_name or member.name
+                suffix = f"（{member.profession}）" if member.profession else ""
+                roster.append(f"{member.name} {label}{suffix}")
         return PromptContext(
             mode=ctx.mode,
             cwd=tool_ctx.project_root,
@@ -234,6 +241,8 @@ class ReactEngine(AgentEngine):
             project_root=tool_ctx.project_root,
             tool_specs=self.registry.definitions(),
             todos=list(tool_ctx.todos),
+            expert_text=tool_ctx.expert or "",
+            expert_roster=roster,
             skill_listings=skills.listings() if skills is not None else [],
             loaded_skills=skills.loaded_texts() if skills is not None else [],
             memory_entries=memory_entries or [],

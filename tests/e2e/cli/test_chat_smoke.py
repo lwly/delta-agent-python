@@ -196,3 +196,69 @@ def test_mode_invalid_value_exit_1(e2e_env: dict[str, Path]) -> None:
     r = run_cli(["chat", "任务", "--json", "--mode", "bogus"], e2e_env, fake_provider="scripted")
     assert r.returncode == 1
     assert "未知执行模式" in r.stderr
+
+
+# ── T11：expert 绑定冒烟（--expert 三端贯通）──────────────────────────────────
+
+
+def _write_expert_pkg(project: Path, name: str) -> None:
+    import json as _json
+
+    pkg = project / ".delta-py" / "experts" / name
+    (pkg / "agents").mkdir(parents=True)
+    (pkg / "expert.json").write_text(
+        _json.dumps(
+            {
+                "name": name,
+                "expert_type": "agent",
+                "agent_name": "main",
+                "display_name": {"zh": "评审专家"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (pkg / "agents" / "main.md").write_text("你是评审专家，请评审代码。", encoding="utf-8")
+
+
+def test_expert_list_cli_smoke(e2e_env: dict[str, Path]) -> None:
+    _write_expert_pkg(e2e_env["project"], "review")
+    r = run_cli(["expert", "list"], e2e_env)
+    assert r.returncode == 0, f"stderr={r.stderr[:300]}"
+    assert "review" in r.stdout and "评审专家" in r.stdout
+    r2 = run_cli(["expert", "show", "review"], e2e_env)
+    assert r2.returncode == 0
+    assert "expert_type: agent" in r2.stdout
+
+
+def test_expert_run_smoke_persists_binding(e2e_env: dict[str, Path]) -> None:
+    _write_expert_pkg(e2e_env["project"], "review")
+    r = run_cli(
+        ["run", "评审任务", "--json", "--expert", "review"],
+        e2e_env,
+        fake_provider="scripted",
+    )
+    assert r.returncode == 0, f"stderr={r.stderr[:300]}"
+    report = parse_json_report(r.stdout)
+    assert report is not None
+    assert "E2E_FAKE_DONE" in str(report["result"])
+
+    db = e2e_env["home"] / ".delta-py" / "agent.db"
+    conn = sqlite3.connect(db)
+    try:
+        row = conn.execute("SELECT expert, expert_type FROM sessions LIMIT 1").fetchone()
+        assert row is not None and row[0] == "review" and row[1] == "agent"
+    finally:
+        conn.close()
+
+
+def test_expert_chat_oneshot_smoke(e2e_env: dict[str, Path]) -> None:
+    _write_expert_pkg(e2e_env["project"], "review")
+    r = run_cli(
+        ["chat", "评审任务", "--json", "--expert", "review"],
+        e2e_env,
+        fake_provider="scripted",
+    )
+    assert r.returncode == 0, f"stderr={r.stderr[:300]}"
+    report = parse_json_report(r.stdout)
+    assert report is not None and "E2E_FAKE_DONE" in str(report["result"])

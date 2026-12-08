@@ -1,10 +1,13 @@
-"""PromptAssembler：L1–L7 有序组装 + 静态段 hash 缓存（T04，P0-12）。
+"""PromptAssembler：L1–L8 有序组装 + 静态段 hash 缓存（T04，P0-12）。
 
 本模块的「缓存」指的是静态层（``static=True``）产物的 sha256 键缓存（对齐 TS
 版静态段缓存）。**预留说明**：M1 各静态层 build 本身廉价，命中时不产生实际
 计算收益（查缓存前 build 已完成）；缓存价值在 T07 三模式全量生效、静态段构建
 变重后显现，命中计数（``cache_hits``）自始可用作验证依据。模式段
-（engine/mode_prompt）不属七层，追加在七层之后。
+（engine/mode_prompt）不属八层，追加在八层之后。
+
+``ASSEMBLER_VERSION`` 参与静态缓存键：层结构变化（如 T11 新增 Expert 层）
+时 bump，保证旧键全部失效（缓存前缀失效），不做键迁移。
 """
 
 from __future__ import annotations
@@ -17,6 +20,9 @@ from delta_agent_shared import DeltaError
 from ..engine.mode_prompt import mode_prompt_segment
 from .layers import LAYER_HEADERS, PromptContext, PromptLayer, PromptSection, default_layers
 from .overrides import OverrideSet
+
+#: 组装器版本：参与静态缓存键；层结构/静态段语义变化时 bump（T11 Expert 层 → 2）
+ASSEMBLER_VERSION = 2
 
 
 @dataclass
@@ -55,7 +61,9 @@ class PromptAssembler:
                     )
                 text = overrides.texts[section.layer]
             if section.static:
-                key = hashlib.sha256(f"{section.layer}:{text}".encode()).hexdigest()
+                key = hashlib.sha256(
+                    f"v{ASSEMBLER_VERSION}:{section.layer}:{text}".encode()
+                ).hexdigest()
                 cached = self._static_cache.get(key)
                 if cached is not None:
                     hits += 1

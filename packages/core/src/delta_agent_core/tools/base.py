@@ -17,6 +17,7 @@ from delta_agent_shared.errors import DeltaError
 from delta_agent_shared.types import CamelModel, ConfirmRequest, ToolResult
 
 from ..changes.store import FileChangeStore
+from ..experts.parser import AgentMember, ExpertPackage
 from ..memory.store import MemoryStore
 from ..skills.layered import SkillState
 
@@ -39,6 +40,23 @@ ConfirmResponder = Callable[[ConfirmRequest], Awaitable[ConfirmResult]]
 
 AskUserResponder = Callable[[str, list[str] | None], Awaitable[str]]
 """ask_user 通道：提问 → 阻塞等待用户回答。"""
+
+
+@runtime_checkable
+class SubagentRunner(Protocol):
+    """task 工具的子代理运行器（SubagentRunner 满足该协议，T11 P1-10）。
+
+    用 Protocol 而非直接 import engine.subagent：tools.base 被引擎层模块级引用，
+    直接 import 会构成 engine→tools→engine 循环。鸭子类型保证注入可用。
+    """
+
+    async def run(
+        self,
+        prompt: str,
+        *,
+        parent: ToolContext,
+        member: AgentMember | None = None,
+    ) -> Any: ...
 
 
 @runtime_checkable
@@ -104,6 +122,17 @@ class ToolContext(CamelModel):
     changes: FileChangeStore | None = None
     #: 后台命令通道（T10 P1-15 F-54；run_command 后台模式/task_output 消费，None = 回落进程单例）
     background: BackgroundTaskChannel | None = None
+    #: 子代理运行器（T11 P1-10；task 工具消费，None = 未注入 → task 降级失败）
+    subagent: SubagentRunner | None = None
+    #: 子代理嵌套深度（0 = 主会话；MAX_SUBAGENT_DEPTH=1 → 子代理不可再派生）
+    subagent_depth: int = 0
+    #: 本轮已发起的团队成员委派次数（task 工具单轮委派 ≤8 计数）
+    team_delegations: int = 0
+    #: 当前会话绑定的专家系统提示词（T11 P1-17；Expert 层注入，None = 未绑定）
+    expert: str | None = None
+    #: 团队专家包（T11 P1-17；task 工具按成员委派消费。子代理 ctx **不传成员**
+    #: ——该字段不复制进子 ToolContext，构成深度上限的结构性防线）
+    expert_team: ExpertPackage | None = None
     default_timeout_ms: int | None = None
 
 

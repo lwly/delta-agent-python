@@ -7,6 +7,13 @@ build/
 .venv/
 venv/
 
+# web / desktop（npm 侧）
+node_modules/
+release/
+release-*/
+# PyInstaller 后端二进制产物（scripts/build-backend.sh）
+packages/backend-dist/
+
 # tooling caches
 .pytest_cache/
 .mypy_cache/

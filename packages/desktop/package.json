@@ -1,0 +1,21 @@
+{
+  "name": "@delta-py/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "description": "delta-py 桌面壳（Electron：spawn Python serve 后端 + 加载 Web 控制台）",
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "npm run build && electron .",
+    "dist": "npm run build && electron-builder --config electron-builder.yml"
+  },
+  "devDependencies": {
+    "@types/node": "^22.8.0",
+    "electron": "^38.2.0",
+    "electron-builder": "^25.1.8",
+    "sharp": "^0.35.6",
+    "typescript": "^5.6.3"
+  }
+}

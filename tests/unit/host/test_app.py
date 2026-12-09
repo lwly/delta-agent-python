@@ -47,7 +47,9 @@ async def test_health_and_index(app_ctx) -> None:
     r = await client.get("/api/health")
     assert r.status_code == 200 and r.json() == {"ok": True}
     r = await client.get("/")
-    assert r.status_code == 200 and "delta-py host" in r.text
+    # 静态托管已替换占位（packages/web/dist 存在时返回控制台页面，缺失时返回占位说明页），
+    # 两种形态的稳定公共特征：200 + HTML 文档
+    assert r.status_code == 200 and "<!doctype html>" in r.text.lower()
 
 
 async def test_session_chain(app_ctx, host_env: Path) -> None:

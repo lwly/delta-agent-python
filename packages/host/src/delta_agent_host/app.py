@@ -215,7 +215,6 @@ def create_app(
             await created.close()
 
     app = FastAPI(title="delta-py host", lifespan=lifespan, version="0.1.0")
-    app.include_router(static_router)
     if created is not None:
         # 注入路径（测试）：ASGITransport 不跑 lifespan，直接挂上依赖并接通 Web 确认通道
         if created._confirm is None:  # noqa: SLF001 — 同仓装配层接线
@@ -699,6 +698,8 @@ def create_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    # 静态托管（含 /{path} catch-all）必须最后挂载，避免吞掉上面注册的 /api 路由
+    app.include_router(static_router)
     return app
 
 

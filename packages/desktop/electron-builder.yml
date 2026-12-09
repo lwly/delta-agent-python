@@ -1,0 +1,34 @@
+# delta-py 桌面壳打包配置（electron-builder）
+# 签名/公证挂起（发布前补齐）：mac 需 Developer ID + notarize
+appId: com.delta.agent.py
+productName: delta-py
+npmRebuild: false
+directories:
+  output: release
+files:
+  - dist/**
+  - package.json
+  # 托盘/窗口图标：resolveWindowIcon() 按相对 main.js 的 ../icons/icon.png 解析，
+  # 缺失会导致打包形态 Tray 不创建、关窗驻留静默退化为直接退出
+  - icons/icon.png
+  - "!**/node_modules/**/{test,tests,__tests__,examples,example,docs,benchmark,benchmarks}/**"
+  - "!**/node_modules/**/*.test.*"
+  - "!**/node_modules/**/*.spec.*"
+extraResources:
+  # Web 控制台构建产物（先 cd packages/web && npm run build）
+  - from: ../web/dist
+    to: web
+  # Python 后端二进制（先 python scripts/build_backend.py —— PyInstaller onefile）
+  - from: ../backend-dist
+    to: backend
+mac:
+  target: dmg
+  category: public.app-category.developer-tools
+  icon: icons/icon.icns
+  identity: null  # 签名挂起：证书到位后替换为 Developer ID
+win:
+  target: nsis
+  icon: icons/icon.ico
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

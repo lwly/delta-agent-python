@@ -12,7 +12,7 @@ from delta_agent_core.tools.base import ConfirmResponder, ConfirmResult
 from delta_agent_shared import EXIT_GENERIC_ERROR, EXIT_OK, ConfirmRequest, DeltaError
 
 from ..confirm_card import render_and_wait
-from ..headless import run_headless
+from ..headless import attach_run_archive, run_headless
 from ..repl import run_repl
 from ..runtime import RunOptions, create_service, normalize_mode
 from ..ui.renderer import StreamRenderer
@@ -33,7 +33,9 @@ def _confirm_with_notify() -> ConfirmResponder:
     return _confirm
 
 
-async def _run(task: str | None, json_output: bool, opts: RunOptions) -> int:
+async def _run(
+    task: str | None, json_output: bool, opts: RunOptions, explicit_turns: bool
+) -> int:
     try:
         confirm = None if json_output else _confirm_with_notify()
         service = await create_service(opts, confirm=confirm)
@@ -45,14 +47,22 @@ async def _run(task: str | None, json_output: bool, opts: RunOptions) -> int:
         project_id = await service.ensure_project(opts.project_root)
         handle = await service.open_session(project_id)
         if task is not None:
-            renderer = None if json_output else StreamRenderer()
+            # T15 P1-24：headless 留档（chat 一次性任务与 run 同口径）
+            attach_run_archive(service, handle.session_id)
+            renderer = (
+                None
+                if json_output
+                else StreamRenderer(changes=service.changes, session_id=handle.session_id)
+            )
             return await run_headless(
                 service, handle, task, json_output=json_output, renderer=renderer
             )
         if json_output:
             typer.echo("--json 仅支持一次性任务（提供任务参数）", err=True)
             return EXIT_GENERIC_ERROR
-        await run_repl(service, handle)
+        await run_repl(
+            service, handle, max_turns=opts.max_turns, explicit_turns=explicit_turns
+        )
         return EXIT_OK
     except Exception as exc:  # noqa: BLE001 — 会话编排错误 → 退出码 1
         typer.echo(_err_message(exc), err=True)
@@ -69,7 +79,9 @@ def chat(
     permission: Annotated[str, typer.Option("--permission", "-P", help="权限档三选一")] = "default",
     yolo: Annotated[bool, typer.Option("--yolo", help="yolo 武装开关")] = False,
     max_cost: Annotated[float | None, typer.Option("--max-cost", help="会话成本预算 USD")] = None,
-    max_turns: Annotated[int, typer.Option("--max-turns", help="轮次上限")] = 50,
+    max_turns: Annotated[
+        int | None, typer.Option("--max-turns", help="轮次上限（显式给出时状态行展示进度条）")
+    ] = None,
     mode: Annotated[
         str, typer.Option("--mode", help="执行模式：react / plan-execute / multi-agent")
     ] = "react",
@@ -89,13 +101,13 @@ def chat(
         permission=permission,
         yolo=yolo,
         max_cost=max_cost,
-        max_turns=max_turns,
+        max_turns=max_turns or 50,
         project_root=os.getcwd(),
         mode=mode_value,
         expert=expert,
         interactive=task is None,
     )
-    exit_code = asyncio.run(_run(task, json_output, opts))
+    exit_code = asyncio.run(_run(task, json_output, opts, explicit_turns=max_turns is not None))
     if exit_code != EXIT_OK:
         raise typer.Exit(exit_code)
 

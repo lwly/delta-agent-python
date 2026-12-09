@@ -1048,6 +1048,23 @@ class SessionHub:
 
 #### 决策口径（如需变更回写本文档）
 
+**实施回写（2026-12-09，T15 交付）**：
+
+- Evals 落位 `packages/cli/src/delta_agent_cli/evals/`（checks/runner/suites/report）：复用 headless 内核
+  （headless 属 CLI 包），core 不反向依赖；headless 拆出 `run_headless_report`（返回退出码+结构化报告），
+  `run_headless` 保留原 stdout JSON 契约。
+- `compact_diff` 折叠口径细化：未变更连续段 **>40 行** 才折叠为前后各 2 行上下文 + skip 标记；
+  ≤40 行整体保留（「40 行 ±2」）；变更行（add/del）永远保留。
+- `tool_used_any` 判分仅在显式给出（含空列表 = 「至少调用过任意工具」）时生效，缺省不判分——
+  避免误伤 `no_tools` 用例；其余 checks 按字段是否存在判分。
+- TUI 形态按上文口径：不引入 Textual；REPL 状态行为 Rich Live 单行（spinner/显式 max_turns 进度条/
+  tokens·费用/todo N/M），`--max-turns` 显式给出才展示进度条（缺省 50 只计数）。
+- 日志：serve 通道由 `create_app` lifespan 自建（`RunLog` + `DailyFileSink`→`~/.delta-py/logs/
+  serve-YYYYMMDD.log`）；headless 留档 `attach_run_archive`（`FileSink`→`runs/<HHmmss>-<sid8>.log`）
+  挂在 `chat 一次性任务` 与 `run` 入口；`delta-py logs [--follow]` 读最新 serve 日志。
+  session/service 埋点经 `service.run_log`（None = 完全旁路）；host `/api/logs` 与 `/api/logs/stream`
+  在 run_log 未注入（测试自建 service）时 404。
+
 - **TUI 形态差异（记录在案）**：设计文档 P1-19 推荐 Textual；本批次默认以**现有 Typer+Rich REPL 承载渲染细节**（diff 彩色/状态行/流式光标/进度条），不引入 Textual 依赖——若评审要求完整 Textual 交互形态（全屏 TUI），另行拍板立项。
 - Evals 落 `.delta-py/evals/`（隔离红线）；注意 Typer 子命令与根命令同名选项遮蔽问题（TS 版 enablePositionalOptions 坑，Python 侧实施时验证 `--model/--provider/--db` 传递）。
 - 日志单行文本落盘、结构化 LogEntry 进内存/SSE 的分层照搬 TS；append 失败静默（日志永不影响主流程）。

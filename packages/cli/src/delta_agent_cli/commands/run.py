@@ -16,7 +16,7 @@ from delta_agent_core.media.images import load_image_attachment
 from delta_agent_core.onboarding.index import maybe_onboard
 from delta_agent_shared import EXIT_GENERIC_ERROR, EXIT_OK, DeltaError, ImageAttachment
 
-from ..headless import run_headless
+from ..headless import attach_run_archive, run_headless
 from ..runtime import RunOptions, create_service, normalize_mode
 from ..ui.renderer import StreamRenderer
 
@@ -37,9 +37,15 @@ async def _run(
     try:
         project_id = await service.ensure_project(opts.project_root)
         handle = await service.open_session(project_id)
+        # T15 P1-24：headless 留档（cron 子进程即 delta-py run 自动获得）
+        attach_run_archive(service, handle.session_id)
         # T14 P1-18：headless 同步触发 onboarding（失败静默留 pending）
         await maybe_onboard(service.provider, opts.project_root, model=opts.model)
-        renderer = None if json_output else StreamRenderer()
+        renderer = (
+            None
+            if json_output
+            else StreamRenderer(changes=service.changes, session_id=handle.session_id)
+        )
         return await run_headless(
             service, handle, task, json_output=json_output, renderer=renderer, images=images
         )

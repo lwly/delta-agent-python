@@ -364,3 +364,48 @@ async def test_git_endpoints_404(app_ctx, host_env: Path) -> None:
     assert r.status_code == 404
     r = await client.post("/api/sessions/nope/worktree", json={"action": "create"})
     assert r.status_code == 404
+
+
+async def test_logs_endpoints(app_ctx) -> None:
+    """T15 P1-24：未注入 run_log → 404；注入后 tail 返回结构化 LogEntry。"""
+    from delta_agent_core.logging.logger import RunLog
+
+    app, client = app_ctx
+    svc = app.state.service
+    svc.run_log = None
+    r = await client.get("/api/logs")
+    assert r.status_code == 404
+    r = await client.get("/api/logs/stream")
+    assert r.status_code == 404
+
+    rl = RunLog()
+    rl.log("info", "session", "sid-fix", "hello host")
+    svc.run_log = rl
+    r = await client.get("/api/logs?limit=10")
+    assert r.status_code == 200
+    logs = r.json()["logs"]
+    assert logs and logs[-1]["msg"] == "hello host" and logs[-1]["sessionId"] == "sid-fix"
+
+
+async def test_logs_stream_first_frame_is_tail(app_ctx) -> None:
+    """SSE 首帧 tail：订阅即得既有日志，随后新日志实时到达。"""
+    import json as _json
+
+    from delta_agent_core.logging.logger import RunLog
+
+    app, client = app_ctx
+    svc = app.state.service
+    rl = RunLog()
+    rl.log("info", "session", "sid-fix", "existing line")
+    svc.run_log = rl
+
+    async with client.stream("GET", "/api/logs/stream") as resp:
+        assert resp.status_code == 200
+        first_data: str | None = None
+        async for line in resp.aiter_lines():
+            if line.startswith("data:"):
+                first_data = line[len("data:") :].strip()
+                break
+    assert first_data is not None
+    entry = _json.loads(first_data)
+    assert entry["msg"] == "existing line"

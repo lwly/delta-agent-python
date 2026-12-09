@@ -173,3 +173,39 @@ async def test_json_report_shape(make_service, capsys: pytest.CaptureFixture[str
     assert out["errorCode"] == ""
     assert out["usage"]["inputTokens"] > 0
     assert set(out) == {"status", "sessionId", "result", "toolCalls", "usage", "errorCode"}
+
+
+async def test_run_headless_report_matches_exit_protocol(make_service) -> None:
+    """T15：headless 内核（run_headless_report）返回结构与退出码一致。"""
+    from delta_agent_cli.headless import run_headless_report
+
+    svc = await make_service(ScriptedProvider([_text_end_scene()]))
+    project_id = await svc.ensure_project(str(svc._project_root))
+    handle = await svc.open_session(project_id)
+    code, report = await run_headless_report(svc, handle, "任务")
+    assert code == EXIT_OK
+    assert report.status == "completed"
+    assert report.result == "任务完成。"
+    assert report.usage["inputTokens"] == 120
+
+
+async def test_attach_run_archive_writes_file(
+    make_service, isolated_home: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """T15 P1-24：headless 留档 runs/<HHmmss>-<sid8>.log 且埋点落盘。"""
+    import re
+
+    from delta_agent_cli.headless import attach_run_archive, run_headless_report
+
+    svc = await make_service(ScriptedProvider([_text_end_scene()]))
+    project_id = await svc.ensure_project(str(svc._project_root))
+    handle = await svc.open_session(project_id)
+    attach_run_archive(svc, handle.session_id)
+    assert svc.run_log is not None
+    await run_headless_report(svc, handle, "留档任务")
+    runs_dir = isolated_home / ".delta-py" / "logs" / "runs"
+    files = list(runs_dir.glob("*.log"))
+    assert len(files) == 1
+    assert re.fullmatch(r"\d{6}-[0-9a-f]{8}\.log", files[0].name)
+    content = files[0].read_text(encoding="utf-8")
+    assert "run_start" in content and "run_done" in content

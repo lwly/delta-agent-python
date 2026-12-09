@@ -21,6 +21,7 @@ import json
 from dataclasses import dataclass, field
 
 from delta_agent_core.engine.base import RunInput
+from delta_agent_core.logging.logger import FileSink, RunLog
 from delta_agent_core.notify import notify_run_done
 from delta_agent_core.session import SessionHandle, SessionService
 from delta_agent_shared import (
@@ -37,6 +38,22 @@ from delta_agent_shared import (
 from .ui.renderer import StreamRenderer
 
 _MAX_TURNS_MARK = "已达最大轮次上限"
+
+
+def attach_run_archive(service: SessionService, session_id: str) -> None:
+    """headless 留档（T15 P1-24）：``~/.delta-py/logs/runs/<HHmmss>-<sid8>.log``。
+
+    cron 子进程即 ``delta-py run``，自动获得留档。留档失败静默（RunLog 自身
+    吞写异常），绝不影响任务执行。
+    """
+    from datetime import datetime
+    from pathlib import Path
+
+    from delta_agent_shared import ConfigDirs
+
+    runs_dir = Path(ConfigDirs.user_dir()) / "logs" / "runs"
+    stamp = datetime.now().strftime("%H%M%S")
+    service.run_log = RunLog(sinks=[FileSink(runs_dir / f"{stamp}-{session_id[:8]}.log")])
 
 
 @dataclass
@@ -79,6 +96,24 @@ async def run_headless(
     （stdout 属输出契约，日志走 stderr）。``images`` 为随本次消息发送的
     图片附件（T14 P1-21）。
     """
+    exit_code, report = await run_headless_report(
+        service, handle, text, json_output=json_output, renderer=renderer, images=images
+    )
+    if json_output:
+        print(report.to_json())
+    return exit_code
+
+
+async def run_headless_report(
+    service: SessionService,
+    handle: SessionHandle,
+    text: str,
+    *,
+    json_output: bool = False,
+    renderer: StreamRenderer | None = None,
+    images: list[ImageAttachment] | None = None,
+) -> tuple[int, HeadlessReport]:
+    """headless 内核（T15 evals 复用）：返回 (退出码, 结构化报告)，不做终端输出。"""
     report = HeadlessReport(session_id=handle.session_id)
     import time as _time
 
@@ -95,22 +130,16 @@ async def run_headless(
         async for ev in stream:
             _accumulate(ev, report)
             if not json_output and renderer is not None:
-                renderer.handle(ev)
+                await renderer.handle(ev)
     except KeyboardInterrupt:
         report.status = "interrupted"
         report.error_code = "interrupted"
-        exit_code = EXIT_INTERRUPTED
-        if json_output:
-            print(report.to_json())
-        return exit_code
+        return EXIT_INTERRUPTED, report
     except Exception as exc:  # noqa: BLE001 — 会话编排异常 → 退出码 1
         report.status = "failed"
         report.result = str(exc)
         report.error_code = "generic_error"
-        exit_code = EXIT_GENERIC_ERROR
-        if json_output:
-            print(report.to_json())
-        return exit_code
+        return EXIT_GENERIC_ERROR, report
     finally:
         # F-33 桌面通知：done finally 触发点（入口层，时长门控在 notifier）
         notify_run_done(
@@ -145,9 +174,7 @@ async def run_headless(
             exit_code = EXIT_ENGINE_FATAL
     else:
         exit_code = EXIT_OK
-    if json_output:
-        print(report.to_json())
-    return exit_code
+    return exit_code, report
 
 
 def _accumulate(ev: AgentEvent, report: HeadlessReport) -> None:
@@ -166,4 +193,4 @@ def _accumulate(ev: AgentEvent, report: HeadlessReport) -> None:
         report.result = ev.error.message if ev.error else "unknown error"
 
 
-__all__ = ["HeadlessReport", "run_headless"]
+__all__ = ["HeadlessReport", "run_headless", "run_headless_report"]

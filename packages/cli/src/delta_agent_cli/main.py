@@ -10,6 +10,7 @@ from .commands import (
     dispatch,
     expert,
     hooks,
+    logs,
     mcp,
     models,
     notify,
@@ -22,6 +23,7 @@ from .commands import (
     usage,
 )
 from .commands.cron import cron_app
+from .commands.evals import evals_app
 
 app = typer.Typer(
     name="delta-py",
@@ -49,7 +51,9 @@ app.add_typer(sandbox.sandbox_app, name="sandbox")
 app.add_typer(cron_app, name="cron")
 app.add_typer(notify.notify_app, name="notify")
 app.add_typer(onboarding.app)
+app.add_typer(evals_app, name="evals")
 app.command(name="usage")(usage.usage)
+app.command(name="logs")(logs.logs)
 
 
 @app.callback()

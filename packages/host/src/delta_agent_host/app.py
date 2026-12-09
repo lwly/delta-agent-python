@@ -14,15 +14,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sse_starlette.sse import EventSourceResponse
+from sse_starlette.sse import EventSourceResponse  # type: ignore[attr-defined] # noqa: I001
 
 from delta_agent_core.changes.git_policy import as_commit_policy
 from delta_agent_core.cron import CronJob, CronStore
@@ -190,6 +191,15 @@ def create_app(
         if created is None:
             created = await SessionService.create(
                 project_root=project_root, confirm=_web_confirm, interactive=True
+            )
+            # T15 P1-24：serve 日志通道（结构化进内存/SSE，单行落盘按日文件）
+            from pathlib import Path
+
+            from delta_agent_core.logging.logger import DailyFileSink, RunLog
+            from delta_agent_shared import ConfigDirs
+
+            created.run_log = RunLog(
+                sinks=[DailyFileSink(Path(ConfigDirs.user_dir()) / "logs")]
             )
         app.state.service = created
         app.state.api = ReadOnlyApi(created.store)
@@ -658,6 +668,36 @@ def create_app(
         api: ReadOnlyApi = app.state.api
         sessions = await UsageStore(api.store).by_session(rng, project_id=project_id, limit=limit)
         return {"sessions": [s.to_dict() for s in sessions]}
+
+    # ── T15 P1-24：全链路日志 ─────────────────────────────────────────────────
+    # 约定：run_log 未注入（测试路径自建 service）→ 404；结构化 LogEntry 出站
+
+    def _run_log_or_404() -> Any:
+        svc = _get_service()
+        if svc.run_log is None:
+            raise HTTPException(status_code=404, detail="日志通道未注入")
+        return svc.run_log
+
+    @app.get("/api/logs")
+    async def api_logs(limit: int = 100) -> dict[str, Any]:
+        run_log = _run_log_or_404()
+        entries = run_log.tail(limit)
+        return {"logs": [e.model_dump(by_alias=True) for e in entries]}
+
+    @app.get("/api/logs/stream")
+    async def api_logs_stream() -> StreamingResponse:
+        run_log = _run_log_or_404()
+
+        async def log_frames() -> AsyncIterator[bytes]:
+            for entry in run_log.tail(100):  # 首帧 tail：SSE 快照
+                data = json.dumps(entry.model_dump(by_alias=True), ensure_ascii=False)
+                yield f"event: log\ndata: {data}\n\n".encode()
+
+        return StreamingResponse(
+            log_frames(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store"},
+        )
 
     return app
 

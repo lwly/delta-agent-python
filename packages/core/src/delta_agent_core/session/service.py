@@ -49,6 +49,7 @@ from ..git.worktree import WorktreeManager, worktree_path_for
 from ..hooks.manager import HookManager
 from ..llm.provider import LLMProvider
 from ..llm.router import ModelRouter, RoutedSummarizer
+from ..logging.logger import RunLog
 from ..mcp.config import McpServerConfig, load_mcp_config
 from ..mcp.manager import McpManager
 from ..memory.store import MemoryStore
@@ -164,6 +165,8 @@ class SessionService:
         self._sandboxes: dict[str, SandboxRuntime] = {}
         #: F-32 模型路由（T14 P1-13）：aux kind 解析；主 Provider/主模型做回退底座
         self.router = ModelRouter(main_provider=provider, main_model=self._model)
+        #: F-41 全链路日志（T15 P1-24）：入口层注入（serve/headless 各自装配）；None = 不埋点
+        self.run_log: RunLog | None = None
 
     @classmethod
     async def create(
@@ -491,6 +494,16 @@ class SessionService:
         pending_calls: list[ToolCall] = []
         current_turn: int | None = None
 
+        def _rlog(level: str, msg: str) -> None:
+            """F-41 埋点收口（T15 P1-24）：run_log 未注入或写入失败均不影响主流程。"""
+            if self.run_log is not None:
+                try:
+                    self.run_log.log(level, "session", session_id, msg)
+                except Exception:  # noqa: BLE001 — 日志永不影响主流程
+                    pass
+
+        _rlog("info", f"run_start mode={row.mode} text={input.text[:80]!r}")
+
         async def flush_assistant() -> None:
             nonlocal pending_text, pending_calls
             if pending_text or pending_calls:
@@ -516,6 +529,9 @@ class SessionService:
                 elif event.type == "tool_call_start" and event.call is not None:
                     pending_calls.append(event.call)
                 elif event.type == "tool_result" and event.result is not None:
+                    tool_name = next(
+                        (c.name for c in pending_calls if c.id == event.result.call_id), ""
+                    )
                     # 先 flush 持有 tool_calls 的 assistant 行，保证 DB 序列为
                     # assistant(tool_calls) → tool，resume 重放才符合 Provider 配对约束
                     await flush_assistant()
@@ -527,6 +543,13 @@ class SessionService:
                             tool_call_id=event.result.call_id,
                         ),
                     )
+                    _rlog(
+                        "info" if event.result.ok else "warn",
+                        f"tool_result tool={tool_name} call={event.result.call_id} "
+                        f"ok={event.result.ok}",
+                    )
+                elif event.type == "error" and event.error is not None:
+                    _rlog("error", f"error {event.error.message}")
                 elif event.type == "budget_warning":
                     self.budget_exhausted = self.budget_exhausted or bool(
                         event.used_pct and event.used_pct >= 1.0
@@ -540,6 +563,7 @@ class SessionService:
             await flush_assistant()
         finally:
             # 消费方提前退出/异常也要收口注册表与订阅者流（GeneratorExit 亦覆盖）
+            _rlog("info", f"run_done turns={current_turn}")
             self.hub.finish(session_id)
             self._aborts.pop(session_id, None)
 

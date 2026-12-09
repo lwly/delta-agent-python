@@ -19,6 +19,7 @@ from delta_agent_core.session import SessionHandle, SessionService
 from delta_agent_shared import DeltaError, ImageAttachment
 
 from .ui.renderer import StreamRenderer
+from .ui.status import StatusLine
 
 _SLASH_HELP = """斜杠命令：
   /help      显示本帮助
@@ -115,10 +116,15 @@ async def run_repl(
     *,
     console: Console | None = None,
     first_text: str | None = None,
+    max_turns: int | None = None,
+    explicit_turns: bool = False,
 ) -> None:
-    """交互循环。``first_text`` 非空时先处理一次该输入（resume 续跑用）。"""
+    """交互循环。``first_text`` 非空时先处理一次该输入（resume 续跑用）。
+
+    ``explicit_turns`` 为 True（CLI 显式 --max-turns）时状态行展示轮次进度条。
+    """
     con = console or Console()
-    renderer = StreamRenderer(con)
+    renderer = StreamRenderer(con, changes=service.changes, session_id=handle.session_id)
     con.print(f"[bold]delta-py[/bold] 会话 [dim]{handle.session_id[:8]}…[/dim]（/help 查看命令）")
 
     # F-27 SessionStart（fire-and-forget；钩子失败不影响会话）
@@ -179,15 +185,21 @@ async def run_repl(
         import time as _time
 
         _turn_started = _time.monotonic()
+        status = StatusLine(
+            con, max_turns=max_turns, explicit_turns=explicit_turns
+        )
         try:
             images = pending_images or None
             pending_images.clear()
+            status.start()
             try:
                 async for ev in service.send(
                     handle.session_id, RunInput(text=text, images=images)
                 ):
-                    renderer.handle(ev)
+                    status.on_event(ev)
+                    await renderer.handle(ev)
             finally:
+                status.stop()
                 # F-33 桌面通知：done finally 触发点（入口层，时长门控在 notifier）
                 notify_run_done(handle.session_id, int((_time.monotonic() - _turn_started) * 1000))
                 # F-27 Stop：每轮任务结束（含异常/中断）触发

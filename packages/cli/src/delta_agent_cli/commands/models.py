@@ -16,6 +16,16 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from delta_agent_core.llm.router import (
+    KNOWN_ROUTE_KINDS,
+    routing_set_enabled,
+)
+from delta_agent_core.llm.router import (
+    routing_remove as routing_remove_cfg,
+)
+from delta_agent_core.llm.router import (
+    routing_set as routing_set_cfg,
+)
 from delta_agent_core.providers.keystore import KeyStore
 from delta_agent_core.providers.registry import (
     KNOWN_VENDORS,
@@ -142,6 +152,73 @@ def test(
     else:
         con.print(f"[red]✗ {provider_id} 连通失败[/red]：{result.detail}")
         raise typer.Exit(1)
+
+
+# ── 模型路由（T14 P1-13：routing 与 providers 同文件共存）───────────────────
+
+
+@app.command(name="routing")
+def routing() -> None:
+    """查看模型路由配置（routing 块）。"""
+    cfg = _registry().load_routing()
+    con = Console()
+    con.print(f"路由总开关：[bold]{'开' if cfg.enabled else '关'}[/bold]")
+    if not cfg.rules:
+        kinds = "/".join(KNOWN_ROUTE_KINDS)
+        con.print(f"[dim]（无路由规则；kind 体系可扩展，起步支持 {kinds}）[/dim]")
+        return
+    table = Table(title="Routing Rules")
+    table.add_column("Kind")
+    table.add_column("Provider")
+    table.add_column("Model")
+    for kind, rule in cfg.rules.items():
+        table.add_row(kind, rule.provider or "（主 Provider）", rule.model or "-")
+    con.print(table)
+    if any(k not in KNOWN_ROUTE_KINDS for k in cfg.rules):
+        con.print("[dim]含非起步 kind（扩展 kind 按规则直接生效）[/dim]")
+
+
+@app.command(name="routing-set")
+def routing_set(
+    kind: Annotated[
+        str, typer.Argument(help="任务 kind（distill/summarize/subagent 或扩展 kind）")
+    ],
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="Provider id（缺省 = 主 Provider 换模型）"),
+    ] = None,
+    model: Annotated[str | None, typer.Option("--model", help="模型名")] = None,
+) -> None:
+    """设置/更新一条路由规则（不自动开启总开关）。"""
+    if not model and not provider:
+        _fail("必须提供 --model 或 --provider（至少其一）")
+    cfg = routing_set_cfg(kind, provider=provider, model=model)
+    typer.echo(
+        f"已设置路由 {kind} → {provider or '主 Provider'}/{model or '主模型'}"
+        f"（总开关 {'开' if cfg.enabled else '关'}，可用 models routing-on 开启）"
+    )
+
+
+@app.command(name="routing-remove")
+def routing_remove(kind: Annotated[str, typer.Argument(help="任务 kind")]) -> None:
+    """删除一条路由规则。"""
+    if not routing_remove_cfg(kind):
+        _fail(f"未找到路由规则: {kind}")
+    typer.echo(f"已删除路由规则 {kind}")
+
+
+@app.command(name="routing-on")
+def routing_on() -> None:
+    """开启模型路由总开关。"""
+    routing_set_enabled(True)
+    typer.echo("模型路由已开启（未命中规则/构建失败时回退主模型）")
+
+
+@app.command(name="routing-off")
+def routing_off() -> None:
+    """关闭模型路由总开关。"""
+    routing_set_enabled(False)
+    typer.echo("模型路由已关闭（全部回退主模型）")
 
 
 __all__ = ["app"]

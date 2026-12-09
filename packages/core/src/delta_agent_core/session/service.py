@@ -32,11 +32,12 @@ from delta_agent_shared import (
     Message,
     RunContext,
     ToolCall,
+    UsageSummary,
 )
 
 from ..changes.git_policy import GitCommitPolicy, evaluate_commit_policy
 from ..changes.store import FileChangeStore
-from ..context.budget import BudgetManager
+from ..context.budget import BudgetManager, UsageDelta
 from ..context.compressor import ContextCompressor
 from ..engine.base import RunInput
 from ..engine.hub import EngineHub
@@ -47,10 +48,12 @@ from ..git.run import GitOutcome, current_branch, suggest_branch_name
 from ..git.worktree import WorktreeManager, worktree_path_for
 from ..hooks.manager import HookManager
 from ..llm.provider import LLMProvider
+from ..llm.router import ModelRouter, RoutedSummarizer
 from ..mcp.config import McpServerConfig, load_mcp_config
 from ..mcp.manager import McpManager
 from ..memory.store import MemoryStore
 from ..prompts.assembler import PromptAssembler
+from ..prompts.overrides import OverrideResolver, load_project_overrides
 from ..providers.resolver import resolve_provider
 from ..sandbox.config import load_sandbox_config
 from ..sandbox.runtime import (
@@ -159,6 +162,8 @@ class SessionService:
         #: F-30 沙箱 runtime（T12）：按会话缓存；执行器构造期固化 project_root，
         #: worktree 切换后以新工作根重建实例（D8，T09 留尾联动）
         self._sandboxes: dict[str, SandboxRuntime] = {}
+        #: F-32 模型路由（T14 P1-13）：aux kind 解析；主 Provider/主模型做回退底座
+        self.router = ModelRouter(main_provider=provider, main_model=self._model)
 
     @classmethod
     async def create(
@@ -417,7 +422,10 @@ class SessionService:
         handle = SessionHandle(row)
         self.hub.register(handle)
 
-        await self.store.append_message(session_id, Message(role="user", content=input.text))
+        await self.store.append_message(
+            session_id,
+            Message(role="user", content=input.text, images=input.images or None),
+        )
         # 引擎自行追加 user 消息（messages = [*history, user]），此处剔除刚落库的一条
         history = (await self.store.list_messages(session_id))[:-1]
 
@@ -568,6 +576,22 @@ class SessionService:
                 await self._mcp_manager.register_all_into(registry)
             tasks = PlanTaskStore(self.store.conn)
             budget = BudgetManager(token_budget=self._token_budget, cost_budget=self._cost_budget)
+
+            # T14 P1-18：项目级 agent.md 走既有三级覆盖链注入 L3（缺失/损坏为空）
+            overrides = None
+            try:
+                project_overrides = load_project_overrides(self._project_root)
+                if project_overrides:
+                    overrides = OverrideResolver().resolve(project=project_overrides)
+            except Exception as exc:  # noqa: BLE001 — 覆盖文件损坏不阻塞建会话
+                logger.warning("agent.md 覆盖加载失败，使用内置默认: %s", exc)
+
+            # T14 P1-13：压缩摘要走路由小模型（kind='summarize'），usage 按路由
+            # 模型归因落库并计入会话预算；路由不可用时压缩器回退确定性摘要
+            compressor = ContextCompressor(
+                summarizer=RoutedSummarizer(self.router, self._aux_usage_recorder(row.id, budget))
+            )
+
             # Plan/Multi-Agent 引擎在此惰性导入：engine 包 __init__ → multi_agent →
             # session 包 → service 的模块级导入会成环（tasks 表存储被引擎引用）
             from ..engine.multi_agent import MultiAgentEngine
@@ -581,10 +605,11 @@ class SessionService:
                     registry=registry,
                     assembler=PromptAssembler(),
                     budget=budget,
-                    compressor=ContextCompressor(),
+                    compressor=compressor,
                     max_turns=self._max_turns,
                     model=self._model,
                     memory=self._memory,
+                    overrides=overrides,
                 ),
             )
             hub.register(
@@ -594,10 +619,11 @@ class SessionService:
                     registry=registry,
                     assembler=PromptAssembler(),
                     budget=budget,
-                    compressor=ContextCompressor(),
+                    compressor=compressor,
                     tasks=tasks,
                     max_turns=self._max_turns,
                     model=self._model,
+                    overrides=overrides,
                 ),
             )
             hub.register(
@@ -607,10 +633,11 @@ class SessionService:
                     registry=registry,
                     assembler=PromptAssembler(),
                     budget=budget,
-                    compressor=ContextCompressor(),
+                    compressor=compressor,
                     tasks=tasks,
                     max_turns=self._max_turns,
                     model=self._model,
+                    overrides=overrides,
                 ),
             )
             self._subagents[row.id] = SubagentRunner(
@@ -620,9 +647,28 @@ class SessionService:
                 policy=self._policy,
                 model=self._model,
                 max_turns=self._max_turns,
+                router=self.router,
             )
             self._hubs[row.id] = hub
         return hub
+
+    def _aux_usage_recorder(self, session_id: str, budget: BudgetManager) -> Any:
+        """aux 调用（压缩摘要）usage 归因回调：预算入账 + usage 表按模型落库。"""
+
+        async def _record(delta: UsageDelta, model: str) -> None:
+            budget.record(delta)
+            await self.store.append_usage(
+                session_id,
+                0,
+                UsageSummary(
+                    input_tokens=delta.input_tokens,
+                    output_tokens=delta.output_tokens,
+                    cost=delta.cost,
+                ),
+                model=model,
+            )
+
+        return _record
 
 
 __all__ = ["SessionHandle", "SessionService"]

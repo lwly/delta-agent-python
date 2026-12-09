@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from delta_agent_shared import DeltaError
+from delta_agent_shared.config import DIR_NAME
 
 from .layers import LAYER_ORDER
 
@@ -56,8 +57,24 @@ def load_project_overrides(project_root: str | Path) -> dict[str, str]:
 
     文件缺失或为空时返回空 dict（不覆盖内置默认）。其余文件的加载属 T05/T08。
     """
-    path = Path(project_root) / ".delta-py" / "agent.md"
+    path = Path(project_root) / DIR_NAME / "agent.md"
     if not path.is_file():
         return {}
     content = path.read_text("utf-8").strip()
     return {"project": content} if content else {}
+
+
+def load_project_memory_entries(project_root: str | Path) -> list[str]:
+    """读取项目级 ``<root>/.delta-py/MEMORY.md`` → L7 记忆注入条目（T14 P1-18）。
+
+    onboarding 确认后的 MEMORY.md 走既有 L 层注入链复用（L7 记忆层）；
+    空行/``#`` 开头行跳过；文件缺失返回空列表。记忆 L2 存储不受影响。
+    """
+    path = Path(project_root) / DIR_NAME / "MEMORY.md"
+    if not path.is_file():
+        return []
+    return [
+        line.strip()
+        for line in path.read_text("utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]

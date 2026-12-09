@@ -31,6 +31,7 @@ from delta_agent_shared import (
     EXIT_MAX_TURNS,
     EXIT_OK,
     AgentEvent,
+    ImageAttachment,
 )
 
 from .ui.renderer import StreamRenderer
@@ -70,11 +71,13 @@ async def run_headless(
     *,
     json_output: bool = False,
     renderer: StreamRenderer | None = None,
+    images: list[ImageAttachment] | None = None,
 ) -> int:
     """单发执行一次任务并返回退出码（0–5 完整协议）。
 
     ``json_output=True`` 时不做终端渲染，结束后向 stdout 输出 JSON 报告
-    （stdout 属输出契约，日志走 stderr）。
+    （stdout 属输出契约，日志走 stderr）。``images`` 为随本次消息发送的
+    图片附件（T14 P1-21）。
     """
     report = HeadlessReport(session_id=handle.session_id)
     import time as _time
@@ -88,7 +91,7 @@ async def run_headless(
                     "SessionStart", session_id=handle.session_id, project_id=handle.project_id
                 )
             )
-        stream = service.send(handle.session_id, RunInput(text=text))
+        stream = service.send(handle.session_id, RunInput(text=text, images=images))
         async for ev in stream:
             _accumulate(ev, report)
             if not json_output and renderer is not None:

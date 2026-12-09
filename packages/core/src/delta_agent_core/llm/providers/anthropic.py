@@ -60,13 +60,29 @@ def convert_messages(messages: list[Message]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for m in messages:
         if m.role == "user":
-            out.append({"role": "user", "content": m.content})
+            if m.images:
+                blocks: list[dict[str, Any]] = [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img.media_type,
+                            "data": img.data_b64,
+                        },
+                    }
+                    for img in m.images
+                ]
+                if m.content:
+                    blocks.append({"type": "text", "text": m.content})
+                out.append({"role": "user", "content": blocks})
+            else:
+                out.append({"role": "user", "content": m.content})
         elif m.role == "assistant":
-            blocks: list[dict[str, Any]] = []
+            ablocks: list[dict[str, Any]] = []
             if m.content:
-                blocks.append({"type": "text", "text": m.content})
+                ablocks.append({"type": "text", "text": m.content})
             for c in m.tool_calls or []:
-                blocks.append(
+                ablocks.append(
                     {
                         "type": "tool_use",
                         "id": c.id,
@@ -75,7 +91,7 @@ def convert_messages(messages: list[Message]) -> list[dict[str, Any]]:
                     }
                 )
             out.append(
-                {"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]}
+                {"role": "assistant", "content": ablocks or [{"type": "text", "text": ""}]}
             )
         elif m.role == "tool":
             block = {

@@ -12,7 +12,9 @@ from typing import Annotated
 
 import typer
 
-from delta_agent_shared import EXIT_GENERIC_ERROR, EXIT_OK, DeltaError
+from delta_agent_core.media.images import load_image_attachment
+from delta_agent_core.onboarding.index import maybe_onboard
+from delta_agent_shared import EXIT_GENERIC_ERROR, EXIT_OK, DeltaError, ImageAttachment
 
 from ..headless import run_headless
 from ..runtime import RunOptions, create_service, normalize_mode
@@ -23,7 +25,9 @@ def _err_message(exc: Exception) -> str:
     return exc.message if isinstance(exc, DeltaError) else str(exc)
 
 
-async def _run(task: str, json_output: bool, opts: RunOptions) -> int:
+async def _run(
+    task: str, json_output: bool, opts: RunOptions, images: list[ImageAttachment] | None
+) -> int:
     try:
         confirm = None if json_output else None  # headless 通道 fail-safe 自动拒绝
         service = await create_service(opts, confirm=confirm)
@@ -33,9 +37,11 @@ async def _run(task: str, json_output: bool, opts: RunOptions) -> int:
     try:
         project_id = await service.ensure_project(opts.project_root)
         handle = await service.open_session(project_id)
+        # T14 P1-18：headless 同步触发 onboarding（失败静默留 pending）
+        await maybe_onboard(service.provider, opts.project_root, model=opts.model)
         renderer = None if json_output else StreamRenderer()
         return await run_headless(
-            service, handle, task, json_output=json_output, renderer=renderer
+            service, handle, task, json_output=json_output, renderer=renderer, images=images
         )
     except Exception as exc:  # noqa: BLE001 — 会话编排错误 → 退出码 1
         typer.echo(_err_message(exc), err=True)
@@ -61,6 +67,9 @@ def run(
     expert: Annotated[
         str | None, typer.Option("--expert", help="绑定专家包名（见 delta-py expert list）")
     ] = None,
+    image: Annotated[
+        list[str] | None, typer.Option("--image", help="图片附件路径（可重复，随消息发送）")
+    ] = None,
 ) -> None:
     """headless 单发执行任务（--json 默认开启，退出码 0–5）。"""
     try:
@@ -68,6 +77,13 @@ def run(
     except DeltaError as exc:
         typer.echo(_err_message(exc), err=True)
         raise typer.Exit(EXIT_GENERIC_ERROR) from None
+    attachments: list[ImageAttachment] | None = None
+    if image:
+        try:
+            attachments = [load_image_attachment(p) for p in image]
+        except DeltaError as exc:
+            typer.echo(_err_message(exc), err=True)
+            raise typer.Exit(EXIT_GENERIC_ERROR) from None
     opts = RunOptions(
         provider=provider,
         model=model or "",
@@ -79,7 +95,7 @@ def run(
         mode=mode_value,
         expert=expert,
     )
-    exit_code = asyncio.run(_run(task, json_output, opts))
+    exit_code = asyncio.run(_run(task, json_output, opts, attachments))
     if exit_code != EXIT_OK:
         raise typer.Exit(exit_code)
 

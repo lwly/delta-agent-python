@@ -27,6 +27,7 @@ from ..context.budget import BudgetManager, UsageDelta
 from ..context.compressor import ContextCompressor
 from ..experts.parser import AgentMember
 from ..llm.provider import LLMProvider
+from ..llm.router import ModelRouter
 from ..prompts.assembler import PromptAssembler
 from ..tools.base import ConfirmResult, ToolContext
 from ..tools.permissions import TOOL_CAPABILITY, PermissionGateway, PermissionPolicy
@@ -84,6 +85,7 @@ class SubagentRunner:
         policy: PermissionPolicy | None = None,
         model: str = "",
         max_turns: int = 50,
+        router: ModelRouter | None = None,
     ) -> None:
         self.provider = provider
         self.registry = registry
@@ -91,6 +93,16 @@ class SubagentRunner:
         self.policy = policy or PermissionPolicy()
         self.model = model
         self.max_turns = max_turns
+        #: 模型路由（T14 P1-13）：task 子代理经 router 取 kind='subagent' 小模型，
+        #: 未注入/未启用/构建失败回退主 Provider/主模型（回退是默认行为）
+        self.router = router
+
+    def _resolve_model(self) -> tuple[LLMProvider, str]:
+        if self.router is not None:
+            aux = self.router.route_aux("subagent")
+            if aux is not None:
+                return aux
+        return self.provider, self.model
 
     async def run(
         self,
@@ -150,14 +162,15 @@ class SubagentRunner:
             expert=expert_text,
             changes=changes,
         )
+        provider, model = self._resolve_model()
         engine = ReactEngine(
-            provider=self.provider,
+            provider=provider,
             registry=child_registry,
             assembler=PromptAssembler(),
             budget=child_budget,
             compressor=ContextCompressor(),
             max_turns=self.max_turns,
-            model=self.model,
+            model=model,
         )
         ctx = RunContext(
             session_id=parent.session_id,

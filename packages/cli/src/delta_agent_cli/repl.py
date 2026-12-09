@@ -13,11 +13,50 @@ import asyncio
 from rich.console import Console
 
 from delta_agent_core.engine.base import RunInput
+from delta_agent_core.media.images import load_image_attachment
 from delta_agent_core.notify import notify_run_done
 from delta_agent_core.session import SessionHandle, SessionService
-from delta_agent_shared import DeltaError
+from delta_agent_shared import DeltaError, ImageAttachment
 
 from .ui.renderer import StreamRenderer
+
+_SLASH_HELP = """斜杠命令：
+  /help      显示本帮助
+  /plan      Plan-and-Execute 模式（占位：属 T07）
+  /search    会话检索（占位：属 T08）
+  /changes   本会话文件变更 diff 汇总（T09）
+  /rollback [检查点ID]
+             回滚本会话文件变更（缺省回滚全部，含确认）
+  /image <路径...>
+             暂存图片附件，随下一条消息发送
+  /exit      退出（或 Ctrl+C / Ctrl+D）"""
+
+
+def stage_images(text: str, pending: list[ImageAttachment], con: Console) -> bool:
+    """``/image <路径...>``：加载并暂存图片附件（T14 P1-21）。
+
+    返回 True 表示输入已被该命令消费；加载失败的路径逐个报错，合法的照常暂存。
+    """
+    from pathlib import Path
+
+    args = text[len("/image") :].strip()
+    if not args:
+        con.print("[red]用法：/image <图片路径...>[/red]")
+        return True
+    loaded = 0
+    for raw in args.split():
+        try:
+            att = load_image_attachment(Path(raw))
+            if len(pending) + loaded >= 5:
+                con.print(f"[red]单条消息最多 5 张图片，{raw} 未暂存[/red]")
+                break
+            pending.append(att)
+            loaded += 1
+            con.print(f"[green]已暂存[/green] {raw}（{att.media_type}）")
+        except DeltaError as exc:
+            con.print(f"[red]{exc.message}[/red]")
+    con.print(f"[dim]当前待发送图片 {len(pending)} 张，随下一条消息发送[/dim]")
+    return True
 
 _SLASH_HELP = """斜杠命令：
   /help      显示本帮助
@@ -91,6 +130,8 @@ async def run_repl(
         )
 
     pending = first_text
+    #: /image 暂存的图片附件（随下一条消息发送，T14 P1-21）
+    pending_images: list[ImageAttachment] = []
     while True:
         try:
             text = pending if pending is not None else con.input("[bold green]›[/bold green] ")
@@ -114,6 +155,9 @@ async def run_repl(
                     f"[yellow]占位命令：{text[1:]} 属后续里程碑（T07/T08），尚未实现。[/yellow]"
                 )
                 continue
+            if text.startswith("/image"):
+                stage_images(text, pending_images, con)
+                continue
             if text == "/changes":
                 await _slash_changes(con, service, handle.session_id)
                 continue
@@ -136,8 +180,12 @@ async def run_repl(
 
         _turn_started = _time.monotonic()
         try:
+            images = pending_images or None
+            pending_images.clear()
             try:
-                async for ev in service.send(handle.session_id, RunInput(text=text)):
+                async for ev in service.send(
+                    handle.session_id, RunInput(text=text, images=images)
+                ):
                     renderer.handle(ev)
             finally:
                 # F-33 桌面通知：done finally 触发点（入口层，时长门控在 notifier）

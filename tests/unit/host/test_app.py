@@ -21,6 +21,9 @@ async def host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("DELTA_FAKE_PROVIDER", "scripted")
     host_env = tmp_path / "proj"
     host_env.mkdir()
+    # host 单测不走 onboarding（剧情桩 Provider 有状态，onboarding 直调会消耗剧情）
+    (host_env / ".delta-py").mkdir()
+    (host_env / ".delta-py" / "onboarding.json").write_text('{"auto": false}', encoding="utf-8")
     return host_env
 
 

@@ -71,6 +71,11 @@ def test_files_registry_complete() -> None:
         "skills": "skills",
         "hooks": "hooks.json",
         "sandbox": "sandbox.json",
+        # T14 P1-18 onboarding 产物
+        "onboarding": "onboarding.json",
+        "memory_md": "MEMORY.md",
+        "agent_md_draft": "agent.md.draft",
+        "memory_md_draft": "MEMORY.md.draft",
     }
     assert FILES == expected
 

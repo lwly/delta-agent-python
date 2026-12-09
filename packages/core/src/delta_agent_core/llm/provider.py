@@ -20,6 +20,8 @@ from pydantic import ConfigDict
 from delta_agent_shared import Message, ModelInfo, StreamEvent, ToolSpec
 from delta_agent_shared.types import CamelModel
 
+from ..media.images import estimate_image_tokens
+
 _CJK_RE = re.compile(r"[\u3200-\u9FFF\uF900-\uFAFF]")
 
 
@@ -67,12 +69,17 @@ def count_tokens_of(text: str) -> int:
 
 
 def estimate_tokens_of(messages: list[Message]) -> int:
-    """消息列表粗估（对齐 TS 版 estimateTokens 口径：每条 +4，每个 tool_call +8）。"""
+    """消息列表粗估（对齐 TS 版 estimateTokens 口径：每条 +4，每个 tool_call +8）。
+
+    图片附件按「封顶面积/750」计价计入（T14 P1-21：预算/压缩自动计入图片 token）。
+    """
     total = 0
     for m in messages:
         total += 4 + count_tokens_of(m.content)
         for c in m.tool_calls or []:
             total += count_tokens_of(c.arguments) + 8
+        for img in m.images or []:
+            total += estimate_image_tokens(img)
     return total
 
 

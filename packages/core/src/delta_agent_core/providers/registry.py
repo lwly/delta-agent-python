@@ -28,6 +28,23 @@ from .keystore import KeyStore
 
 Vendor = Literal["anthropic", "openai-compatible"]
 
+
+class RoutingRule(CamelModel):
+    """单条路由规则（T14 P1-13）：``provider`` 缺省 = 主 Provider 换模型。"""
+
+    provider: str | None = None
+    model: str | None = None
+
+
+class RoutingConfig(CamelModel):
+    """models.json 的 ``routing`` 块：总开关 + kind → 规则映射。
+
+    kind 体系可扩展（distill/summarize/subagent 起步），任意字符串均可成键。
+    """
+
+    enabled: bool = False
+    rules: dict[str, RoutingRule] = {}
+
 KNOWN_VENDORS: dict[str, Vendor] = {
     "anthropic": "anthropic",
     "openai": "openai-compatible",
@@ -74,6 +91,9 @@ class TestResult(BaseModel):
 class ModelsFile(CamelModel):
     version: int = 1
     providers: list[ProviderConfig] = []
+    #: 模型路由规则（T14 P1-13 F-32）：``{enabled, rules{kind:{provider?, model}}}``。
+    #: 加载 all-or-nothing（任一非法整块忽略），见 ``_load``。
+    routing: RoutingConfig | None = None
 
 
 # 类作用域内 `list` 方法名会遮蔽内建泛型，跨方法标注统一用模块级别名
@@ -106,8 +126,18 @@ class ProviderRegistry:
     def _load(self) -> ModelsFile:
         try:
             raw = json.loads(self._file.read_text("utf-8"))
+            if not isinstance(raw, dict):
+                return ModelsFile()
+            # routing 块 all-or-nothing：先剥离再单独校验，任一非法整块忽略，
+            # 不影响 providers 的加载（T14 P1-13）
+            routing_raw = raw.pop("routing", None)
             parsed = ModelsFile.model_validate(raw)
             if parsed.version == 1:
+                if routing_raw is not None:
+                    try:
+                        parsed.routing = RoutingConfig.model_validate(routing_raw)
+                    except ValueError:
+                        parsed.routing = None
                 return parsed
         except (OSError, ValueError):
             pass  # 缺失/损坏文件 → 空库（下次保存时覆盖）
@@ -120,6 +150,11 @@ class ProviderRegistry:
             data.model_dump_json(by_alias=True, indent=2) + "\n", "utf-8"
         )
         os.replace(tmp, self._file)
+        # 与 KeyStore 密文同级的敏感配置（含 API Key 密文），收紧到 0600
+        try:
+            os.chmod(self._file, 0o600)
+        except OSError:
+            pass
 
     # ── CRUD ──────────────────────────────────────────────────────────────
 
@@ -223,6 +258,19 @@ class ProviderRegistry:
         for p in data.providers:
             p.default = p.id == provider_id
 
+    # ── routing（T14 P1-13：与 providers 同文件共存）───────────────────────
+
+    def load_routing(self) -> RoutingConfig:
+        """读取路由配置（缺失/非法块返回缺省 disabled）。"""
+        data = self._load()
+        return data.routing or RoutingConfig()
+
+    def save_routing(self, cfg: RoutingConfig) -> None:
+        """写回路由配置（保留 providers 与版本号）。"""
+        data = self._load()
+        data.routing = cfg
+        self._save(data)
+
     # ── resolve / 连通性 ──────────────────────────────────────────────────
 
     def resolve(self, provider_id: str) -> LLMProvider:
@@ -311,6 +359,8 @@ __all__ = [
     "ProviderConfig",
     "ProviderRegistry",
     "ProviderView",
+    "RoutingConfig",
+    "RoutingRule",
     "TestResult",
     "mask_key",
     "probe_chat",

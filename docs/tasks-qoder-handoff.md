@@ -1010,6 +1010,12 @@ class SessionHub:
 - 图片不做有损重编码（避免 Pillow 等原生依赖）；attachments 落 content_json 不迁移 schema。
 - onboarding 的 agent.md/MEMORY.md 确认后走既有注入链（L 层机制复用），记忆 L2 不动。
 - 路由 kind 体系可扩展（distill/summarize/subagent 起步），回退是默认行为是关键原则。
+- （T14 实施，2026-12-09）图片 token 退化估算公式（无尺寸时）取 `min(1600, ceil(原始字节/1024))`——TS 口径缺失，按 1KB≈1 token 保守取值；有尺寸走「长边 1568 封顶 → 面积/750」。
+- （T14 实施，2026-12-09）扫描跳过集在规格的 node_modules/.git 之外追加 `.delta-py`（产物自身）/`__pycache__`/`.venv`/`venv`，且跳过一切隐藏目录。
+- （T14 实施，2026-12-09）压缩摘要 RoutedSummarizer 以 `__call__ = summarize` 暴露——compressor 以普通可调用对象调用 summarizer，实例不可调用会被兜底 digest 静默吞掉（陷阱，勿删）。
+- （T14 实施，2026-12-09）消息落库走 `model_dump_json()`（非 by_alias）→ content_json 中 images 为 snake_case 键（media_type/data_b64）；对外 API/事件仍走 camelCase 别名。
+- （T14 实施，2026-12-09）host `CreateSessionBody` 原 `BaseModel` 下 `projectRoot` 别名从未映射（恒为默认 "."），onboarding 自动触发消费 project_root 时暴露；已改 CamelModel 修复（顺带修正 ensure_project 一直按 cwd 分组的潜在错误）。
+- （T14 实施，2026-12-09）onboarding 自动触发跳过 fake provider（脚本化 E2E 适配器，直调 chat 会消耗/打乱剧情）；host 单测夹具以 `onboarding.json auto:false` 关闭自动触发。
 
 #### T14 验收标准
 

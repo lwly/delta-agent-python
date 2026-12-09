@@ -9,6 +9,7 @@ compactions 只追加记录）。触发：tokens ≥ 80% 窗口；目标：压�
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from delta_agent_shared import Message
@@ -62,7 +63,12 @@ def _split_turns(messages: list[Message]) -> list[list[Message]]:
 
 
 class ContextCompressor:
-    """80% 触发 / 55% 目标 / 最近 6 轮保留（阈值均可配）。"""
+    """80% 触发 / 55% 目标 / 最近 6 轮保留（阈值均可配）。
+
+    ``summarizer``（T14 P1-13）：可选的 LLM 摘要生成器（路由小模型）。注入后
+    压缩优先用 LLM 生成滚动摘要；**任何异常/空产出回退确定性摘要**（回退是
+    默认行为）。usage 归因由 summarizer 实现侧经会话服务回调落库。
+    """
 
     def __init__(
         self,
@@ -71,12 +77,14 @@ class ContextCompressor:
         target_pct: float = 0.55,
         keep_recent_turns: int = 6,
         estimator: TokenEstimator | None = None,
+        summarizer: Callable[[str], Awaitable[str | None]] | None = None,
     ) -> None:
         self.window_tokens = window_tokens
         self.trigger_pct = trigger_pct
         self.target_pct = target_pct
         self.keep_recent_turns = keep_recent_turns
         self.estimator = estimator or TokenEstimator()
+        self.summarizer = summarizer
         #: 原始消息永不删除：压缩历史以记录形式追加留存（T05 持久化）
         self.compactions: list[CompactionRecord] = []
 
@@ -97,7 +105,8 @@ class ContextCompressor:
             # 上一次压缩产出的摘要轮视为既有滚动摘要，向前结转
             prev_summary = older[0][0].content
             older = older[1:]
-        summary = self._build_summary(prev_summary, older)
+        digest = self._digest_body(prev_summary, older)
+        summary = await self._summarize(digest)
         compacted = [Message(role="user", content=summary)] + [m for t in keep for m in t]
         after = self.tokens_of(compacted)
 
@@ -130,13 +139,28 @@ class ContextCompressor:
             after_tokens=after,
         )
 
-    def _build_summary(self, prev_summary: str, turns: list[list[Message]]) -> str:
+    async def _summarize(self, digest: str) -> str:
+        """摘要产出：优先 LLM（路由小模型），失败/无注入回退确定性摘要。"""
+        if self.summarizer is not None and digest.strip():
+            try:
+                llm_text = await self.summarizer(digest)
+                if llm_text and llm_text.strip():
+                    return _SUMMARY_PREFIX + "\n" + llm_text.strip()
+            except Exception:  # noqa: BLE001 — 回退是默认行为，LLM 摘要失败不阻塞
+                pass
+        return _SUMMARY_PREFIX + ("\n" + digest if digest else "\n（无更早轮次）")
+
+    def _digest_body(self, prev_summary: str, turns: list[list[Message]]) -> str:
         lines: list[str] = []
         if prev_summary:
             lines.append(prev_summary)
         for turn in turns:
             lines.append(self._turn_digest(turn))
-        return _SUMMARY_PREFIX + ("\n" + "\n".join(lines) if lines else "\n（无更早轮次）")
+        return "\n".join(lines)
+
+    def _build_summary(self, prev_summary: str, turns: list[list[Message]]) -> str:
+        body = self._digest_body(prev_summary, turns)
+        return _SUMMARY_PREFIX + ("\n" + body if body else "\n（无更早轮次）")
 
     def _turn_digest(self, turn: list[Message]) -> str:
         parts: list[str] = []

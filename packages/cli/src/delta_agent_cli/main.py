@@ -13,6 +13,7 @@ from .commands import (
     mcp,
     models,
     notify,
+    onboarding,
     replay,
     resume,
     run,
@@ -47,6 +48,7 @@ app.add_typer(hooks.hooks_app, name="hooks")
 app.add_typer(sandbox.sandbox_app, name="sandbox")
 app.add_typer(cron_app, name="cron")
 app.add_typer(notify.notify_app, name="notify")
+app.add_typer(onboarding.app)
 app.command(name="usage")(usage.usage)
 
 

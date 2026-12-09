@@ -31,11 +31,13 @@ from delta_agent_core.cron.runner import RunSkip, run_job
 from delta_agent_core.cron.scheduler import CronScheduler
 from delta_agent_core.engine.base import RunInput
 from delta_agent_core.notify import notify_confirm_request, notify_run_done
+from delta_agent_core.onboarding.index import maybe_onboard
 from delta_agent_core.server.api import ReadOnlyApi
 from delta_agent_core.session import SessionService
 from delta_agent_core.tools.base import ConfirmResult
 from delta_agent_core.usage import UsageStore, normalize_range
-from delta_agent_shared import ConfirmRequest, StorageError
+from delta_agent_shared import ConfirmRequest, DeltaError, ImageAttachment, StorageError
+from delta_agent_shared.types import CamelModel
 
 from .sse import event_stream
 from .static import router as static_router
@@ -43,13 +45,23 @@ from .static import router as static_router
 logger = logging.getLogger("delta_agent_host")
 
 
-class CreateSessionBody(BaseModel):
+class CreateSessionBody(CamelModel):
+    # CamelModel（populate_by_name + camelCase 别名）：普通 BaseModel 下
+    # "projectRoot" 不会映射到 project_root，曾恒为默认 "."（T14 onboarding 触发暴露）
     project_root: str = "."
     mode: str = "react"
 
 
+class AttachmentBody(CamelModel):
+    """消息图片附件（camelCase 别名；服务端做魔数/限额二次校验）。"""
+
+    media_type: str
+    data_b64: str
+
+
 class MessageBody(BaseModel):
     text: str
+    attachments: list[AttachmentBody] = []
 
 
 class ConfirmBody(BaseModel):
@@ -201,7 +213,7 @@ def create_app(
         app.state.service = created
         app.state.api = ReadOnlyApi(created.store)
 
-    async def _drain_run(session_id: str, text: str) -> None:
+    async def _drain_run(session_id: str, text: str, images: list[Any] | None = None) -> None:
         """后台驱动一次引擎 run（事件由 SessionService 内部 publish 扇出）。"""
         svc = app.state.service
         import time as _time
@@ -209,7 +221,7 @@ def create_app(
         started = _time.monotonic()
         ok = True
         try:
-            async for _ in svc.send(session_id, RunInput(text=text)):
+            async for _ in svc.send(session_id, RunInput(text=text, images=images)):
                 pass
         except Exception as exc:  # noqa: BLE001 — 后台 run 失败仅记日志
             ok = False
@@ -238,6 +250,8 @@ def create_app(
             asyncio.ensure_future(
                 svc.hooks.emit("SessionStart", session_id=handle.session_id, project_id=project_id)
             )
+        # T14 P1-18：会话创建返回后 fire-and-forget 触发 onboarding（失败静默留 pending）
+        asyncio.ensure_future(maybe_onboard(svc.provider, body.project_root))
         return {"sessionId": handle.session_id, "projectId": project_id, "mode": handle.mode}
 
     @app.get("/api/projects/{project_id}/sessions")
@@ -263,7 +277,21 @@ def create_app(
         row = await svc.store.get_session(session_id)
         if row is None:
             raise HTTPException(status_code=404, detail="会话不存在")
-        runs[session_id] = asyncio.create_task(_drain_run(session_id, body.text))
+        images: list[ImageAttachment] | None = None
+        if body.attachments:
+            # T14 P1-21：前端预检属后续 web 包，服务端二次校验本批做
+            from delta_agent_core.media.images import validate_attachments
+
+            try:
+                images = validate_attachments(
+                    [
+                        ImageAttachment(media_type=a.media_type, data_b64=a.data_b64)
+                        for a in body.attachments
+                    ]
+                )
+            except DeltaError as exc:
+                raise HTTPException(status_code=400, detail=exc.message) from None
+        runs[session_id] = asyncio.create_task(_drain_run(session_id, body.text, images))
         return {"accepted": True}
 
     @app.get("/api/sessions/{session_id}/events")

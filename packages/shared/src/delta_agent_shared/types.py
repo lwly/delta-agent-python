@@ -51,17 +51,34 @@ class ToolResult(CamelModel):
     meta: dict[str, Any] | None = None
 
 
+class ImageAttachment(CamelModel):
+    """单张图片附件（T14 P1-21 F-25）。
+
+    ``data_b64`` 为不含 ``data:`` 前缀的纯 base64；``media_type`` 以魔数嗅探
+    结果为准（不信任扩展名）。``width``/``height`` 在加载时可解析出则填充，
+    供 token 计价「封顶面积/750」使用（无尺寸走字节退化估算）。
+    """
+
+    media_type: str
+    data_b64: str
+    width: int | None = None
+    height: int | None = None
+
+
 class Message(CamelModel):
     """一条会话消息（TS: ChatMessage 的 M1 子集）。
 
     ``tool_calls`` / ``tool_call_id`` 为可选扩展位，语义对齐 TS 版
     assistant.toolCalls 与 tool.toolCallId，供引擎 Observation 回喂使用。
+    ``images`` 为 user 消息图片附件（T14 P1-21）：随整条消息 JSON 落
+    messages.content_json，无 schema 迁移。
     """
 
     role: str
     content: str
     tool_calls: list[ToolCall] | None = None
     tool_call_id: str | None = None
+    images: list[ImageAttachment] | None = None
 
 
 class Usage(CamelModel):

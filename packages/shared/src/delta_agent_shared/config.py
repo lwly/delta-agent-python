@@ -29,6 +29,11 @@ FILES: dict[str, str] = {
     # 项目级 <root>/.delta-py/（mcp.json / models.json / hooks.json / sandbox.json 同名复用）
     "agent_md": "agent.md",
     "skills": "skills",
+    # T14 P1-18 项目 onboarding（项目级）
+    "onboarding": "onboarding.json",
+    "memory_md": "MEMORY.md",
+    "agent_md_draft": "agent.md.draft",
+    "memory_md_draft": "MEMORY.md.draft",
 }
 """语义名 → 文件/目录名 的唯一映射。新增配置文件先在此登记。"""
 

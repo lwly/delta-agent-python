@@ -39,7 +39,7 @@ from ..llm.toolcall_accum import ToolCallAccumulator
 from ..memory.store import MemoryStore
 from ..prompts.assembler import PromptAssembler
 from ..prompts.layers import PromptContext
-from ..prompts.overrides import OverrideSet
+from ..prompts.overrides import OverrideSet, load_project_memory_entries
 from ..tools.base import ToolContext
 from ..tools.registry import ToolRegistry
 from .base import AgentEngine, RunInput
@@ -80,7 +80,10 @@ class ReactEngine(AgentEngine):
         # 轮次上限取实例配置与本次 RunContext 的较小值；只进局部变量，
         # 不改写实例状态（引擎实例跨 run 复用，实例污染属缺陷）
         max_turns = min(self.max_turns, ctx.max_turns)
-        messages: list[Message] = [*input.history, Message(role="user", content=input.text)]
+        messages: list[Message] = [
+            *input.history,
+            Message(role="user", content=input.text, images=input.images or None),
+        ]
         memory_entries = await self._recall_memories(input.text, ctx, tool_ctx)
         total_input = 0
         total_output = 0
@@ -261,11 +264,16 @@ class ReactEngine(AgentEngine):
     async def _recall_memories(
         self, query: str, ctx: RunContext, tool_ctx: ToolContext
     ) -> list[str]:
-        """run 前按用户输入召回记忆（T08 P1-02）；未接入返回空。"""
+        """run 前按用户输入召回记忆（T08 P1-02）；未接入返回空。
+
+        T14 P1-18：项目级 ``.delta-py/MEMORY.md``（onboarding 确认产物）条目
+        恒定前置注入（L7 层机制复用），召回条目附后。
+        """
+        entries = load_project_memory_entries(tool_ctx.project_root)
         if self.memory is None:
-            return []
-        entries = await self.memory.recall(query, project_id=ctx.project_id, limit=5)
-        return [f"[{e.layer}] {e.content}" for e in entries]
+            return entries
+        recalled = await self.memory.recall(query, project_id=ctx.project_id, limit=5)
+        return entries + [f"[{e.layer}] {e.content}" for e in recalled]
 
     def system_text(self, ctx: RunContext, tool_ctx: ToolContext) -> str:
         """组装一次完整 system prompt（供 Plan/Multi-Agent 的规划/检查调用复用）。"""

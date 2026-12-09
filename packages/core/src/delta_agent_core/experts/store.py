@@ -11,6 +11,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from delta_agent_shared import ConfigDirs
+from delta_agent_shared.config import DIR_NAME
 
 from ..tools.registry import RestrictedRegistry, ToolRegistry
 from .parser import ExpertPackage, parse_expert_package
@@ -23,7 +24,7 @@ class ExpertStore:
         self._packages: dict[str, ExpertPackage] = {}
         roots: list[Path] = [ConfigDirs.user_dir() / "experts"]
         if project_root is not None:
-            roots.append(Path(project_root) / ".delta-py" / "experts")
+            roots.append(Path(project_root) / DIR_NAME / "experts")
         for base in roots:
             if not base.is_dir():
                 continue

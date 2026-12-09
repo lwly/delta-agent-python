@@ -60,7 +60,21 @@ def convert_messages(messages: list[Message]) -> list[dict[str, Any]]:
         if m.role == "system":
             out.append({"role": "system", "content": m.content})
         elif m.role == "user":
-            out.append({"role": "user", "content": m.content})
+            if m.images:
+                # T14 P1-21：图片走 content parts（data URL），覆盖 openai/deepseek/qwen
+                parts: list[dict[str, Any]] = []
+                if m.content:
+                    parts.append({"type": "text", "text": m.content})
+                parts.extend(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{img.media_type};base64,{img.data_b64}"},
+                    }
+                    for img in m.images
+                )
+                out.append({"role": "user", "content": parts})
+            else:
+                out.append({"role": "user", "content": m.content})
         elif m.role == "assistant":
             has_calls = bool(m.tool_calls)
             if not m.content and not has_calls:
